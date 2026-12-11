@@ -51,9 +51,20 @@
   }
 
   const KEYS = { ArrowUp: 1, ArrowDown: 2, ArrowLeft: 3, ArrowRight: 4, Tab: 9, Enter: 13, Escape: 27 };
+  // While a shift plays out, advance the animation every 70 ms.
+  let timer = null;
+  function animate() {
+    if (timer) return;
+    timer = setInterval(() => {
+      const running = rb.rb_tick();
+      draw();
+      if (!running) { clearInterval(timer); timer = null; }
+    }, 70);
+  }
   function send(code) {
     rb.rb_key(code);
     draw();
+    animate();
   }
   canvas.addEventListener('keydown', (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;

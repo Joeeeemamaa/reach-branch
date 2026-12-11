@@ -1,27 +1,27 @@
 # Reach Branch
 
-A containment-management roguelike that runs in a terminal, and in the browser through WebAssembly. You run a branch in the Ashen Reach of Veridion, the world of my [VeilNet](https://github.com/Joeeeemamaa) project: ten days, three shifts a day, and a handful of anomalies whose rules you have to learn before they cost you your staff.
+A facility-management roguelike that runs in a terminal, and in the browser through WebAssembly. You run a branch in the Ashen Reach of Veridion, the world of my [VeilNet](https://github.com/Joeeeemamaa) project: ten days, three shifts a day, and a handful of anomalies whose rules you have to learn before they cost you your staff.
 
 ```
  REACH BRANCH │ B.A.C. Sable Annex │ Day 1/10 · AFTERNOON shift
- Data 2/6  Funds 20  Exposure ▱▱▱▱▱▱▱▱▱▱ 0/10  Strikes ···
-────────────────────────────────────────────────────────────────────────────────
- CELLS                                          STAFF
- #0731 The Wrong Number           T2 ○         Iven Vey Curious
-   ▱▱▱▱ O· T· K? S? ◆1                 ☾        B▰▰▰▱▱ M▰▰▰▱▱ Obs #0731
- #5167 The Hollow Guest           T2 ○         Tamsin Calder Steady
-   ▱▱▱▱ O? T· K? S? ◆1                          B▰▰▰▰▱ M▰▰▰▰▰ Tend #5167
- #0466 The Man Who Talks Too Slow T3 ○        ▸Yara Renshaw Curious
-   ▱▱▱▱ O? T? K? S?                             B▰▰▰▰▰ M▰▰▰▰▰ rest
-────────────────────────────────────────────────────────────────────────────────
- Iven Vey: Observe on The Wrong Number. Nothing happens.
- Notes on The Wrong Number: Tend would be harmless.
+ Data 4/6  Funds 20  Exposure ▱▱▱▱▱▱▱▱▱▱ 0/10  Strikes ···
+┏━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃CONTROL                 ┃ BREAK ROOM                                      │▲│┃
+┃Data · day              ┃ ☺Gideon                                         │ │┃
+┃◉ 4 staff               ┃                                                 │ │┃
+┣━━━━━━━━━━━━━━━━━━━━━━━━╋━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┫ │┃
+┃≈ #4418 Archive Cat     ┃☎ #0731 Wrong Number   ☾┃◷ #3112 Borrowed-Time Wa┃ │┃
+┃☺Wren·Obs    ☺Tobin·Tend┃☺Fenna·Talk             ┃                        ┃ │┃
+┃▱▱▱▱ O✓T✓K·S?           ┃▰▰▱▱ O?T?K✗S?           ┃▱▱▱▱▱ O?T?K?S?          ┃ │┃
+┣━━━━━━━━━━━━━━━━━━━━━━━━╋━━━━━━━━━━━━━━━━━━━━━━━━╋━━━━━━━━━━━━━━━━━━━━━━━━┫ │┃
+┃░░░░░░ next arrival ░░░░┃░░░░░░    sealed    ░░░░┃░░░░░░    sealed    ░░░░┃ │┃
 ```
 
 ## How it plays
 
 - **Pick a side each run.** As a **B.A.C. branch director** you contain and study, and the Patrons pay for Data. As a **Skarn Works site lead** you harvest the anomalies for "energy", which only extraction earns.
-- **Every shift**, give each staff member a cell and a kind of work: **Observe**, **Tend**, **Talk**, **Seal**, or **Extract** (collectors only). Then press Space.
+- **The facility is a cutaway view**: a control room and break room on top, containment floors below, an elevator shaft on the side. New anomalies unseal more rooms.
+- **Every shift**, move to a room and pick who works there and how: **Observe**, **Tend**, **Talk**, **Seal**, or **Extract** (collectors only). Press Space and watch: staff take the shaft down to their rooms, and each room flashes green, red, or BREACH.
 - **Every anomaly reacts its own way.** Tending the Static Man keeps his signal stable; talking to him is a mistake. The Drink and the Mirror Nurse must be refused out loud, which takes nerve. Answer the Wrong Number twice and you lose that person. The Archive Cat only gets dangerous if you corner it.
 - **You start knowing nothing.** A reaction is learned when someone tries it, or when research reveals it. Observing teaches the most; at 10 research you learn the anomaly's containment rule.
 - **Unrest** builds when work goes wrong, at night for nocturnal anomalies, and overnight for cells nobody handled well. A full bar is a **breach**: staff get hurt, Exposure rises, neighbours stir.
@@ -39,7 +39,7 @@ cargo run --release            # a random run
 cargo run --release -- 42      # replay seed 42
 ```
 
-Keys: ↑↓ pick · Tab switch between staff and cells · Enter assign or open a file · r rest · Space next shift · l log · ? help · Esc back.
+Keys: arrows move between rooms · Enter assign (or the roster, from Control) · Tab roster · d anomaly file · r rest · Space run the shift (any key skips the animation) · l log · ? help · Esc back.
 
 **Browser:**
 
