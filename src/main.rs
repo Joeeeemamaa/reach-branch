@@ -14,17 +14,42 @@ fn main() {
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J");
     let mut app = App::new(seed);
-    let mut stdin = std::io::stdin();
-    let mut buf = [0u8; 64];
+    // Keys come from a reader thread so the screen can animate between key presses.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 64];
+        while let Ok(n) = stdin.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let frame_time = std::time::Duration::from_millis(70);
     loop {
         let _ = write!(out, "{}", app.render().to_ansi());
         let _ = out.flush();
-        let n = match stdin.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        let bytes = if app.animating() {
+            match rx.recv_timeout(frame_time) {
+                Ok(b) => Some(b),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(_) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(b) => Some(b),
+                Err(_) => break,
+            }
         };
-        for key in parse_keys(&buf[..n]) {
-            app.key(key);
+        match bytes {
+            Some(b) => {
+                for key in parse_keys(&b) {
+                    app.key(key);
+                }
+            }
+            None => {
+                app.tick();
+            }
         }
         if app.quit {
             break;

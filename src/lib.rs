@@ -52,6 +52,12 @@ mod web {
         out.len() as u32
     }
 
+    /// Advances the shift animation one frame. Returns 1 while it is still running.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rb_tick() -> u32 {
+        APP.lock().unwrap().as_mut().map(|a| a.tick() as u32).unwrap_or(0)
+    }
+
     #[unsafe(no_mangle)]
     pub extern "C" fn rb_out_ptr() -> *const u8 {
         OUT.lock().unwrap().as_ptr()

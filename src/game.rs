@@ -102,6 +102,15 @@ impl Cell {
     }
 }
 
+/// What happened in a room during the last shift (for the animation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Good,
+    Neutral,
+    Bad,
+    Breach,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ending {
     Won,
@@ -128,6 +137,8 @@ pub struct Game {
     pub pool: Vec<&'static str>,
     pub over: Option<Ending>,
     pub rng: Rng,
+    /// Room outcomes from the last shift, in order.
+    pub events: Vec<(usize, Outcome)>,
 }
 
 impl Game {
@@ -147,7 +158,7 @@ impl Game {
         let cells = start.iter().map(|id| Cell::new(data::kind(id))).collect();
         let mut g = Game {
             seed, side, day: 1, shift: Shift::Morning, cells, staff: Vec::new(), output: 0, total_output: 0,
-            funds: 20, exposure: 0, strikes: 0, log: Vec::new(), pool, over: None, rng,
+            funds: 20, exposure: 0, strikes: 0, log: Vec::new(), pool, over: None, rng, events: Vec::new(),
         };
         for _ in 0..4 {
             g.add_staff();
@@ -177,13 +188,11 @@ impl Game {
     }
 
     fn add_staff(&mut self) {
-        let taken: Vec<String> = self.staff.iter().map(|s| s.name.clone()).collect();
-        let name = loop {
-            let n = format!("{} {}", self.rng.pick(data::FIRST_NAMES), self.rng.pick(data::LAST_NAMES));
-            if !taken.contains(&n) {
-                break n;
-            }
-        };
+        // First names stay unique among living staff, so the map's short labels are unambiguous.
+        let taken: Vec<&str> = self.active_staff().map(|(_, s)| s.name.split(' ').next().unwrap_or("")).collect();
+        let free: Vec<&str> = data::FIRST_NAMES.iter().copied().filter(|n| !taken.contains(n)).collect();
+        let first = if free.is_empty() { *self.rng.pick(data::FIRST_NAMES) } else { *self.rng.pick(&free) };
+        let name = format!("{} {}", first, self.rng.pick(data::LAST_NAMES));
         let trait_ = *self.rng.pick(&TRAITS);
         let body = 3 + self.rng.below(3) as u8;
         let mind = 3 + self.rng.below(3) as u8;
@@ -221,6 +230,7 @@ impl Game {
         if self.over.is_some() {
             return;
         }
+        self.events.clear();
         self.say(format!("── Day {} · {} shift ──", self.day, self.shift.name()), Tone::Info);
         let mut worked: Vec<usize> = Vec::new();
         for si in 0..self.staff.len() {
@@ -365,6 +375,11 @@ impl Game {
                 }
             }
         }
+        self.events.push((ci, match r {
+            React::Good => Outcome::Good,
+            React::Neutral => Outcome::Neutral,
+            _ => Outcome::Bad,
+        }));
         self.research(ci, gain);
     }
 
@@ -435,6 +450,7 @@ impl Game {
         let kind = self.cells[ci].kind;
         self.say(format!("BREACH · {}: {}", kind.name, kind.breach), Tone::Bad);
         self.cells[ci].breaches += 1;
+        self.events.push((ci, Outcome::Breach));
         self.cells[ci].unrest = self.cells[ci].limit() / 2;
         self.exposure = (self.exposure + kind.threat.max(1)).min(EXPOSURE_MAX);
         let on_site: Vec<usize> = self.active_staff().filter(|(_, s)| s.assign.map(|a| a.0) == Some(ci)).map(|(i, _)| i).collect();

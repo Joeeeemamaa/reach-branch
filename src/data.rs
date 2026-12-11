@@ -279,3 +279,22 @@ impl Trait {
         }
     }
 }
+
+/// The symbol drawn in an anomaly's room on the facility map.
+pub fn icon(id: &str) -> char {
+    match id {
+        "8840" => '✶', // the Lantern Moth
+        "4418" => '≈', // the Archive Cat, a shadow on the floor
+        "3112" => '◷', // the Borrowed-Time Watch
+        "5167" => '♙', // the Hollow Guest's chair
+        "0731" => '☎', // the Wrong Number
+        "3947" => '▒', // the Static Man
+        "0466" => '♪', // the Man Who Talks Too Slow
+        "0494" => '◫', // the Mirror Nurse
+        "2301" => '♨', // the Drink
+        "6120" => '§', // the Menders
+        "8512" => '☗', // the Second Shift's badge
+        "7312" => '◉', // the Red-Eyed Sleeper
+        _ => '?',
+    }
+}

@@ -1,8 +1,12 @@
 //! Screens and keys. The same App runs in the terminal and in the browser.
+//!
+//! The main screen is a side view of the facility: a control room and a break room on top, three
+//! containment floors below, and an elevator shaft on the right. Shifts are animated: staff walk
+//! from the break room down the shaft to their rooms, then each room flashes with what happened.
 
-use crate::data::{React, Work, WORKS};
+use crate::data::{self, React, Work, WORKS};
 use crate::frame::{meter, wrap, Color, Frame, H, W};
-use crate::game::{self, Ending, Game, Shift, Side, Tone, DAYS, EXPOSURE_MAX, STRIKES_MAX, STAT_MAX};
+use crate::game::{self, Ending, Game, Outcome, Shift, Side, Tone, DAYS, EXPOSURE_MAX, STAT_MAX, STRIKES_MAX};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -16,16 +20,12 @@ pub enum Key {
     Char(char),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Focus {
-    Staff,
-    Cells,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Screen {
     Title { sel: usize },
     Main,
+    /// Choose a staff member: for a room (cell) or from the roster (None).
+    PickStaff { cell: Option<usize>, sel: usize },
     PickCell { staff: usize, sel: usize },
     PickWork { staff: usize, cell: usize, sel: usize },
     Dossier { cell: usize },
@@ -36,14 +36,61 @@ enum Screen {
     Over,
 }
 
+// ── Facility geometry ──
+const TOP: usize = 2; // first row of the facility
+const FLOOR_H: usize = 4; // border + 3 interior rows
+const FLOORS: usize = 4; // control floor + 3 containment floors
+const ROOM_W: usize = 25; // distance between room walls
+const COLS: usize = 3;
+const SHAFT_X: usize = 77; // where the elevator car runs
+const BOTTOM: usize = TOP + FLOORS * FLOOR_H; // last border row (18)
+const SLOTS: usize = (FLOORS - 1) * COLS; // containment rooms
+const WALK_TICKS: u32 = 16;
+const EFFECT_TICKS: u32 = 12;
+
+fn floor_y(floor: usize) -> usize {
+    TOP + floor * FLOOR_H
+}
+
+/// The containment room (cell slot) at a floor/column, if that position is one.
+fn slot_at(floor: usize, col: usize) -> Option<usize> {
+    if floor == 0 { None } else { Some((floor - 1) * COLS + col) }
+}
+
+fn slot_pos(slot: usize) -> (usize, usize) {
+    (slot / COLS + 1, slot % COLS)
+}
+
+/// Where the k-th worker stands inside a room.
+fn worker_spot(slot: usize, k: usize) -> (usize, usize) {
+    let (floor, col) = slot_pos(slot);
+    (col * ROOM_W + 1 + k * 12, floor_y(floor) + 2)
+}
+
+/// Where the k-th person waits in the break room.
+fn break_spot(k: usize) -> (usize, usize) {
+    (ROOM_W + 2 + (k % 6) * 8, TOP + 2 + k / 6)
+}
+
+struct Walker {
+    path: Vec<(usize, usize)>,
+}
+
+struct Anim {
+    before: Game,
+    walkers: Vec<Walker>,
+    tick: u32,
+    after: Screen,
+}
+
 pub struct App {
     pub game: Option<Game>,
     screen: Screen,
-    focus: Focus,
-    staff_sel: usize,
-    cell_sel: usize,
+    /// Room cursor: floor 0 = control (col 0) and break room (col 1); floors 1-3 = containment.
+    cur: (usize, usize),
     seed: u64,
     note: Option<(String, Tone)>,
+    anim: Option<Anim>,
     pub quit: bool,
 }
 
@@ -54,14 +101,13 @@ const SIDES: [(Side, &str, &str); 2] = [
 
 impl App {
     pub fn new(seed: u64) -> Self {
-        App { game: None, screen: Screen::Title { sel: 0 }, focus: Focus::Staff, staff_sel: 0, cell_sel: 0, seed, note: None, quit: false }
+        App { game: None, screen: Screen::Title { sel: 0 }, cur: (1, 0), seed, note: None, anim: None, quit: false }
     }
 
     fn g(&mut self) -> &mut Game {
         self.game.as_mut().expect("no game")
     }
 
-    /// Visible staff (not gone), as indices into game.staff.
     fn roster(&self) -> Vec<usize> {
         self.game.as_ref().map(|g| g.active_staff().map(|(i, _)| i).collect()).unwrap_or_default()
     }
@@ -71,7 +117,39 @@ impl App {
         WORKS.iter().copied().filter(|w| *w != Work::Extract || side == Side::Collector).collect()
     }
 
+    /// The cell under the cursor, if it's an occupied containment room.
+    fn cursor_cell(&self) -> Option<usize> {
+        let slot = slot_at(self.cur.0, self.cur.1)?;
+        let n = self.game.as_ref()?.cells.len();
+        (slot < n).then_some(slot)
+    }
+
+    pub fn animating(&self) -> bool {
+        self.anim.is_some()
+    }
+
+    /// Advances the shift animation one frame (about 70 ms). Returns whether it's still running.
+    pub fn tick(&mut self) -> bool {
+        if let Some(a) = &mut self.anim {
+            a.tick += 1;
+            if a.tick >= WALK_TICKS + EFFECT_TICKS {
+                self.finish_anim();
+            }
+        }
+        self.anim.is_some()
+    }
+
+    fn finish_anim(&mut self) {
+        if let Some(a) = self.anim.take() {
+            self.screen = a.after;
+        }
+    }
+
     pub fn key(&mut self, k: Key) {
+        if self.anim.is_some() {
+            self.finish_anim(); // any key skips the animation
+            return;
+        }
         self.note = None;
         match self.screen.clone() {
             Screen::Title { sel } => match k {
@@ -79,15 +157,41 @@ impl App {
                 Key::Enter | Key::Char(' ') => {
                     self.game = Some(Game::new(self.seed, SIDES[sel].0));
                     self.seed = self.seed.wrapping_add(0x9E37_79B9);
-                    self.staff_sel = 0;
-                    self.cell_sel = 0;
-                    self.focus = Focus::Staff;
+                    self.cur = (1, 0);
                     self.screen = Screen::Main;
                 }
                 Key::Char('q') | Key::Esc => self.quit = true,
                 _ => {}
             },
             Screen::Main => self.key_main(k),
+            Screen::PickStaff { cell, sel } => {
+                let roster = self.roster();
+                let n = roster.len().max(1);
+                match k {
+                    Key::Up => self.screen = Screen::PickStaff { cell, sel: (sel + n - 1) % n },
+                    Key::Down => self.screen = Screen::PickStaff { cell, sel: (sel + 1) % n },
+                    Key::Enter | Key::Right => {
+                        if let Some(&si) = roster.get(sel) {
+                            self.screen = match cell {
+                                Some(c) => Screen::PickWork { staff: si, cell: c, sel: 0 },
+                                None => {
+                                    let cur = self.g().staff[si].assign.map(|a| a.0).unwrap_or(0);
+                                    Screen::PickCell { staff: si, sel: cur }
+                                }
+                            };
+                        }
+                    }
+                    Key::Char('r') => {
+                        if let Some(&si) = roster.get(sel) {
+                            let _ = self.g().assign(si, None);
+                            let name = self.g().staff[si].name.clone();
+                            self.note = Some((format!("{name} will rest this shift."), Tone::Info));
+                        }
+                    }
+                    Key::Esc | Key::Left | Key::Tab => self.screen = Screen::Main,
+                    _ => {}
+                }
+            }
             Screen::PickCell { staff, sel } => {
                 let n = self.g().cells.len() + 1; // last entry = rest
                 match k {
@@ -118,17 +222,16 @@ impl App {
                     Key::Down => self.screen = Screen::PickWork { staff, cell, sel: (sel + 1) % n },
                     Key::Enter | Key::Right => chosen = Some(works[sel]),
                     Key::Char(c) => chosen = works.iter().copied().find(|w| w.key() == c),
-                    Key::Esc | Key::Left => self.screen = Screen::PickCell { staff, sel: cell },
+                    Key::Esc | Key::Left => self.screen = Screen::Main,
                     _ => {}
                 }
                 if let Some(w) = chosen {
                     match self.g().assign(staff, Some((cell, w))) {
                         Ok(()) => {
+                            let name = self.g().staff[staff].name.clone();
+                            let room = self.g().cells[cell].kind.name;
+                            self.note = Some((format!("{name} → {} in {room}.", w.name()), Tone::Info));
                             self.screen = Screen::Main;
-                            let roster = self.roster();
-                            if let Some(pos) = roster.iter().position(|i| *i == staff) {
-                                self.staff_sel = (pos + 1).min(roster.len().saturating_sub(1));
-                            }
                         }
                         Err(e) => self.note = Some((e.to_string(), Tone::Bad)),
                     }
@@ -191,58 +294,88 @@ impl App {
     }
 
     fn key_main(&mut self, k: Key) {
-        let roster = self.roster();
-        let cells = self.g().cells.len();
+        let (floor, col) = self.cur;
         match k {
-            Key::Tab | Key::Left | Key::Right => {
-                self.focus = if self.focus == Focus::Staff { Focus::Cells } else { Focus::Staff };
-            }
-            Key::Up => match self.focus {
-                Focus::Staff => self.staff_sel = (self.staff_sel + roster.len() - 1) % roster.len().max(1),
-                Focus::Cells => self.cell_sel = (self.cell_sel + cells - 1) % cells,
-            },
-            Key::Down => match self.focus {
-                Focus::Staff => self.staff_sel = (self.staff_sel + 1) % roster.len().max(1),
-                Focus::Cells => self.cell_sel = (self.cell_sel + 1) % cells,
-            },
-            Key::Enter => match self.focus {
-                Focus::Staff => {
-                    if let Some(&si) = roster.get(self.staff_sel) {
-                        let cur = self.g().staff[si].assign.map(|a| a.0).unwrap_or(0);
-                        self.screen = Screen::PickCell { staff: si, sel: cur };
-                    }
-                }
-                Focus::Cells => self.screen = Screen::Dossier { cell: self.cell_sel },
-            },
-            Key::Char('r') => {
-                if let Some(&si) = roster.get(self.staff_sel) {
-                    let _ = self.g().assign(si, None);
+            Key::Up => {
+                if floor > 0 {
+                    self.cur = (floor - 1, if floor - 1 == 0 { col.min(1) } else { col });
                 }
             }
-            Key::Char('d') | Key::Char('i') => self.screen = Screen::Dossier { cell: self.cell_sel.min(cells - 1) },
+            Key::Down => {
+                if floor + 1 < FLOORS {
+                    self.cur = (floor + 1, if floor == 0 && col == 1 { 1 } else { col });
+                }
+            }
+            Key::Left => {
+                if col > 0 {
+                    self.cur = (floor, col - 1);
+                }
+            }
+            Key::Right => {
+                let max = if floor == 0 { 1 } else { COLS - 1 };
+                if col < max {
+                    self.cur = (floor, col + 1);
+                }
+            }
+            Key::Enter => {
+                if floor == 0 {
+                    self.screen = Screen::PickStaff { cell: None, sel: 0 };
+                } else if let Some(c) = self.cursor_cell() {
+                    self.screen = Screen::PickStaff { cell: Some(c), sel: 0 };
+                } else {
+                    self.note = Some(("This room is sealed until the next arrival.".to_string(), Tone::Info));
+                }
+            }
+            Key::Tab | Key::Char('s') => self.screen = Screen::PickStaff { cell: None, sel: 0 },
+            Key::Char('d') | Key::Char('i') => {
+                if let Some(c) = self.cursor_cell() {
+                    self.screen = Screen::Dossier { cell: c };
+                }
+            }
             Key::Char('l') => self.screen = Screen::Log { scroll: 0 },
             Key::Char('?') | Key::Char('h') => self.screen = Screen::Help,
-            Key::Char(' ') | Key::Char('n') => {
-                let day = self.g().day;
-                self.g().run_shift();
-                let g = self.game.as_ref().unwrap();
-                if g.over.is_some() {
-                    self.screen = Screen::Over;
-                } else if g.day != day {
-                    self.screen = Screen::Shop { sel: 0 };
-                }
-                let n = self.roster().len();
-                self.staff_sel = self.staff_sel.min(n.saturating_sub(1));
-            }
+            Key::Char(' ') | Key::Char('n') => self.run_shift(),
             Key::Esc | Key::Char('q') => self.screen = Screen::Title { sel: 0 },
             _ => {}
         }
+    }
+
+    fn run_shift(&mut self) {
+        let before = self.game.clone().unwrap();
+        // Who walks where: assigned staff leave the break room for their room.
+        let mut walkers = Vec::new();
+        let mut per_room = [0usize; SLOTS];
+        for (k, (_, s)) in before.active_staff().enumerate() {
+            let Some((ci, _)) = s.assign else { continue };
+            if s.lost_next || ci >= SLOTS {
+                continue;
+            }
+            let from = break_spot(k);
+            let to = worker_spot(ci, per_room[ci]);
+            per_room[ci] += 1;
+            walkers.push(Walker { path: walk_path(from, to) });
+        }
+        let day = before.day;
+        self.g().run_shift();
+        let g = self.game.as_ref().unwrap();
+        let after = if g.over.is_some() {
+            Screen::Over
+        } else if g.day != day {
+            Screen::Shop { sel: 0 }
+        } else {
+            Screen::Main
+        };
+        self.anim = Some(Anim { before, walkers, tick: 0, after });
     }
 
     // ───────────────────────────── drawing ─────────────────────────────
 
     pub fn render(&self) -> Frame {
         let mut f = Frame::new();
+        if let Some(a) = &self.anim {
+            self.draw_anim(&mut f, a);
+            return f;
+        }
         match &self.screen {
             Screen::Title { sel } => self.draw_title(&mut f, *sel),
             Screen::Over => self.draw_over(&mut f),
@@ -250,13 +383,17 @@ impl App {
             Screen::Log { scroll } => self.draw_log(&mut f, *scroll),
             Screen::Dossier { cell } => self.draw_dossier(&mut f, *cell),
             s => {
-                self.draw_main(&mut f);
+                let g = self.game.as_ref().unwrap();
+                self.draw_header(&mut f, g);
+                draw_facility(&mut f, g, self.works(), Some(self.cur), true, None, 0);
+                self.draw_log_tail(&mut f, g);
                 match s {
+                    Screen::PickStaff { cell, sel } => self.draw_pick_staff(&mut f, *cell, *sel),
                     Screen::PickCell { staff, sel } => self.draw_pick_cell(&mut f, *staff, *sel),
                     Screen::PickWork { staff, cell, sel } => self.draw_pick_work(&mut f, *staff, *cell, *sel),
                     Screen::Shop { sel } => self.draw_shop(&mut f, *sel),
                     Screen::Reinforce { sel } => self.draw_reinforce(&mut f, *sel),
-                    _ => {}
+                    _ => self.draw_hint(&mut f),
                 }
             }
         }
@@ -264,6 +401,43 @@ impl App {
             f.put_w(0, H - 1, W, &format!(" {msg}"), tone_color(*tone));
         }
         f
+    }
+
+    fn draw_hint(&self, f: &mut Frame) {
+        let room = match (self.cur.0, self.cursor_cell()) {
+            (0, _) => " Enter roster",
+            (_, Some(_)) => " Enter assign · d file",
+            _ => " sealed",
+        };
+        f.put_w(0, H - 1, W, &format!("{room} · ←↑↓→ rooms · Tab staff · Space shift · l log · ? help"), Color::Dim);
+    }
+
+    fn draw_anim(&self, f: &mut Frame, a: &Anim) {
+        if a.tick < WALK_TICKS {
+            // Walking: the facility before the shift, staff on their way.
+            self.draw_header(f, &a.before);
+            draw_facility(f, &a.before, self.works(), None, false, None, a.tick);
+            let walking: Vec<(usize, usize)> = a
+                .walkers
+                .iter()
+                .map(|w| {
+                    let step = ((w.path.len() - 1) as u32 * a.tick / (WALK_TICKS - 2)).min(w.path.len() as u32 - 1);
+                    w.path[step as usize]
+                })
+                .collect();
+            for (x, y) in walking {
+                f.put(x, y, "☺", Color::Gold);
+            }
+            f.put_w(0, H - 1, W, &format!(" {} shift · staff heading to their rooms… (any key skips)", a.before.shift.name().to_lowercase()), Color::Dim);
+        } else {
+            // Results: rooms flash with what happened.
+            let g = self.game.as_ref().unwrap();
+            self.draw_header(f, g);
+            let t = a.tick - WALK_TICKS;
+            draw_facility(f, g, self.works(), None, true, Some(&g.events), t);
+            self.draw_log_tail(f, g);
+            f.put_w(0, H - 1, W, " (any key skips)", Color::Dim);
+        }
     }
 
     fn draw_title(&self, f: &mut Frame, sel: usize) {
@@ -277,7 +451,7 @@ impl App {
         for (i, l) in art.iter().enumerate() {
             f.put(7, 2 + i, l, Color::Gold);
         }
-        f.put(12, 8, "A containment night shift in the Ashen Reach, Veridion.", Color::Dim);
+        f.put(12, 8, "A containment facility beneath the Ashen Reach, Veridion.", Color::Dim);
         f.put(12, 10, "Choose who you work for:", Color::Text);
         for (i, (_, name, desc)) in SIDES.iter().enumerate() {
             let y = 12 + i * 3;
@@ -312,116 +486,73 @@ impl App {
         x = f.put(x, 1, "  Strikes ", Color::Text);
         let strikes: String = (0..STRIKES_MAX).map(|i| if i < g.strikes { '✕' } else { '·' }).collect();
         f.put(x, 1, &strikes, if g.strikes > 0 { Color::Red } else { Color::Dim });
-        f.hline(2, Color::Dim);
     }
 
-    fn draw_main(&self, f: &mut Frame, ) {
-        let Some(g) = &self.game else { return };
-        self.draw_header(f, g);
-        let cf = self.focus == Focus::Cells && self.screen == Screen::Main;
-        let sf = self.focus == Focus::Staff && self.screen == Screen::Main;
-        f.put(1, 3, "CELLS", if cf { Color::Gold } else { Color::Dim });
-        f.put(48, 3, "STAFF", if sf { Color::Gold } else { Color::Dim });
-
-        for (ci, c) in g.cells.iter().enumerate() {
-            let y = 4 + ci * 2;
-            let sel = cf && ci == self.cell_sel;
-            let tcol = match c.kind.threat {
-                0..=1 => Color::Green,
-                2 => Color::Blue,
-                3 => Color::Gold,
-                _ => Color::Red,
-            };
-            f.put(0, y, if sel { "▸" } else { " " }, Color::Gold);
-            f.put_w(1, y, 32, &format!("#{} {}", c.kind.id, c.kind.name), if sel { Color::Bright } else { Color::Text });
-            f.put(34, y, &format!("T{} {}", c.kind.threat, c.kind.contain.symbol()), tcol);
-            let near = c.unrest + 1 >= c.limit();
-            let mut x = f.put(3, y + 1, &meter(c.unrest, c.limit(), c.limit()), if near { Color::Red } else { Color::Dim });
-            x += 1;
-            for w in self.works() {
-                let i = w.index();
-                let (mark, col) = if !c.known[i] {
-                    ('?', Color::Dim)
-                } else {
-                    match c.kind.react[i] {
-                        React::Good => ('✓', Color::Green),
-                        React::Neutral => ('·', Color::Text),
-                        React::Bad => ('✗', Color::Red),
-                        React::Refuse => ('!', Color::Gold),
-                    }
-                };
-                x = f.put(x, y + 1, &w.key().to_ascii_uppercase().to_string(), Color::Dim);
-                x = f.put(x, y + 1, &format!("{mark} "), col);
-            }
-            let workers = g.active_staff().filter(|(_, s)| s.assign.map(|a| a.0) == Some(ci)).count();
-            if workers > 0 {
-                f.put(x, y + 1, &format!("◆{workers}"), Color::Blue);
-            }
-            if c.kind.nocturnal {
-                f.put(41, y + 1, "☾", Color::Violet);
-            }
-            if sel {
-                f.highlight(0, y, 46);
-            }
-        }
-
-        let roster: Vec<usize> = g.active_staff().map(|(i, _)| i).collect();
-        for (pos, &si) in roster.iter().enumerate() {
-            let s = &g.staff[si];
-            let y = 4 + pos * 2;
-            if y + 1 >= 18 {
-                break;
-            }
-            let sel = sf && pos == self.staff_sel;
-            f.put(47, y, if sel { "▸" } else { " " }, Color::Gold);
-            let x = f.put(48, y, &s.name, if sel { Color::Bright } else { Color::Text });
-            let mut tag = format!(" {}", s.trait_.name());
-            if s.host {
-                tag.push_str(" ·host");
-            }
-            f.put(x, y, &tag, Color::Dim);
-            let bc = if s.body <= 1 { Color::Red } else { Color::Text };
-            let mc = if s.mind <= 1 { Color::Red } else { Color::Text };
-            let mut x = f.put(49, y + 1, "B", Color::Dim);
-            x = f.put(x, y + 1, &meter(s.body, STAT_MAX, STAT_MAX), bc);
-            x = f.put(x, y + 1, " M", Color::Dim);
-            x = f.put(x, y + 1, &meter(s.mind, STAT_MAX, STAT_MAX), mc);
-            let job = if s.lost_next {
-                ("lost hours".to_string(), Color::Red)
-            } else {
-                match s.assign {
-                    Some((ci, w)) => (format!("{} #{}", w.short(), g.cells[ci].kind.id), Color::Blue),
-                    None => ("rest".to_string(), Color::Dim),
-                }
-            };
-            f.put(x + 1, y + 1, &job.0, job.1);
-            if sel {
-                f.highlight(47, y, 33);
-            }
-        }
-
-        f.hline(18, Color::Dim);
-        let log: Vec<&(String, Tone)> = g.log.iter().rev().take(5).collect();
+    fn draw_log_tail(&self, f: &mut Frame, g: &Game) {
+        let rows = H - 2 - BOTTOM; // between the facility and the hint line
+        let log: Vec<&(String, Tone)> = g.log.iter().rev().take(rows).collect();
         for (i, (t, tone)) in log.iter().rev().enumerate() {
-            f.put_w(1, 19 + i, W - 2, t, tone_color(*tone));
+            f.put_w(1, BOTTOM + 1 + i, W - 2, t, tone_color(*tone));
         }
-        f.put_w(0, H - 1, W, " ↑↓ pick · Tab switch · Enter assign · r rest · Space shift · l log · ? help", Color::Dim);
+    }
+
+    fn staff_row(&self, f: &mut Frame, g: &Game, si: usize, x: usize, y: usize, sel: bool) {
+        let s = &g.staff[si];
+        f.put(x, y, if sel { "▸" } else { " " }, Color::Gold);
+        f.put_w(x + 1, y, 17, &s.name, if sel { Color::Bright } else { Color::Text });
+        f.put_w(x + 18, y, 8, s.trait_.name(), Color::Dim);
+        let bc = if s.body <= 1 { Color::Red } else { Color::Text };
+        let mc = if s.mind <= 1 { Color::Red } else { Color::Text };
+        let mut cx = f.put(x + 26, y, "B", Color::Dim);
+        cx = f.put(cx, y, &meter(s.body, STAT_MAX, STAT_MAX), bc);
+        cx = f.put(cx, y, " M", Color::Dim);
+        cx = f.put(cx, y, &meter(s.mind, STAT_MAX, STAT_MAX), mc);
+        let (job, col) = if s.lost_next {
+            ("lost hours".to_string(), Color::Red)
+        } else {
+            match s.assign {
+                Some((ci, w)) => (format!("{} #{}", w.short(), g.cells[ci].kind.id), Color::Blue),
+                None => ("rest".to_string(), Color::Dim),
+            }
+        };
+        f.put(cx + 1, y, &job, col);
+        if s.host {
+            f.put(cx + 12, y, "host", Color::Red);
+        }
+        if sel {
+            f.highlight(x, y, 66);
+        }
+    }
+
+    fn draw_pick_staff(&self, f: &mut Frame, cell: Option<usize>, sel: usize) {
+        let g = self.game.as_ref().unwrap();
+        let roster = self.roster();
+        let title = match cell {
+            Some(c) => format!("Who works in {}?", g.cells[c].kind.name),
+            None => "Staff roster".to_string(),
+        };
+        f.panel(5, 4, 70, roster.len() + 4, &title, Color::Gold);
+        for (pos, &si) in roster.iter().enumerate() {
+            self.staff_row(f, g, si, 7, 6 + pos, pos == sel);
+        }
+        let hint = if cell.is_some() { " ↑↓ choose · Enter pick work · r rest · Esc back" } else { " ↑↓ choose · Enter assign · r rest · Esc back" };
+        f.put_w(0, H - 1, W, hint, Color::Dim);
     }
 
     fn draw_pick_cell(&self, f: &mut Frame, staff: usize, sel: usize) {
         let g = self.game.as_ref().unwrap();
         let n = g.cells.len() + 1;
-        f.panel(10, 3, 60, n + 4, &format!("Assign {}", g.staff[staff].name), Color::Gold);
+        f.panel(10, 4, 60, n + 4, &format!("Send {} to…", g.staff[staff].name), Color::Gold);
         for (i, c) in g.cells.iter().enumerate() {
-            let y = 5 + i;
-            f.put_w(13, y, 54, &format!("#{} {}   unrest {}/{}", c.kind.id, c.kind.name, c.unrest, c.limit()), if i == sel { Color::Bright } else { Color::Text });
+            let y = 6 + i;
+            f.put_w(13, y, 54, &format!("{} #{} {}   unrest {}/{}", data::icon(c.kind.id), c.kind.id, c.kind.name, c.unrest, c.limit()), if i == sel { Color::Bright } else { Color::Text });
             if i == sel {
                 f.put(12, y, "▸", Color::Gold);
                 f.highlight(12, y, 56);
             }
         }
-        let y = 5 + g.cells.len();
-        f.put(13, y, "Rest this shift (recover Body and Mind)", if sel == n - 1 { Color::Bright } else { Color::Dim });
+        let y = 6 + g.cells.len();
+        f.put(13, y, "The break room (rest: recover Body and Mind)", if sel == n - 1 { Color::Bright } else { Color::Dim });
         if sel == n - 1 {
             f.put(12, y, "▸", Color::Gold);
             f.highlight(12, y, 56);
@@ -433,20 +564,11 @@ impl App {
         let g = self.game.as_ref().unwrap();
         let c = &g.cells[cell];
         let works = self.works();
-        f.panel(8, 3, 64, works.len() + 7, &format!("{} → {}", g.staff[staff].name, c.kind.name), Color::Gold);
+        f.panel(8, 4, 64, works.len() + 7, &format!("{} → {}", g.staff[staff].name, c.kind.name), Color::Gold);
         for (i, w) in works.iter().enumerate() {
-            let y = 5 + i;
+            let y = 6 + i;
             let known = if c.known[w.index()] { game::react_word(c.kind.react[w.index()]) } else { "unknown" };
-            let col = if !c.known[w.index()] {
-                Color::Dim
-            } else {
-                match c.kind.react[w.index()] {
-                    React::Good => Color::Green,
-                    React::Neutral => Color::Text,
-                    React::Bad => Color::Red,
-                    React::Refuse => Color::Gold,
-                }
-            };
+            let col = if c.known[w.index()] { react_color(c.kind.react[w.index()]) } else { Color::Dim };
             f.put(11, y, &format!("[{}] {:<8}", w.key(), w.name()), if i == sel { Color::Bright } else { Color::Text });
             f.put(26, y, w.help(), Color::Dim);
             f.put(61, y, known, col);
@@ -456,7 +578,7 @@ impl App {
             }
         }
         if c.kind.nocturnal {
-            f.put(11, 6 + works.len(), "☾ Worse at night: harmless work turns dangerous on the night shift.", Color::Violet);
+            f.put(11, 7 + works.len(), "☾ Worse at night: harmless work turns dangerous on the night shift.", Color::Violet);
         }
         f.put_w(0, H - 1, W, " ↑↓ or letter to choose · Enter confirm · Esc back", Color::Dim);
     }
@@ -499,9 +621,10 @@ impl App {
     fn draw_dossier(&self, f: &mut Frame, cell: usize) {
         let Some(g) = &self.game else { return };
         self.draw_header(f, g);
+        f.hline(2, Color::Dim);
         let c = &g.cells[cell];
         let k = c.kind;
-        f.put(2, 4, &format!("FILE #{}", k.id), Color::Dim);
+        f.put(2, 4, &format!("FILE #{}   {}", k.id, data::icon(k.id)), Color::Dim);
         f.put(2, 5, k.name, Color::Bright);
         let src = if k.record { "From the B.A.C. compendium" } else { "Written for this game" };
         f.put(2, 6, &format!("Threat {} · containment {} {} · {}{}", k.threat, game::contain_name(k.contain), k.contain.symbol(), src, if k.nocturnal { " · ☾ nocturnal" } else { "" }), Color::Dim);
@@ -515,16 +638,7 @@ impl App {
         y += 1;
         for w in self.works() {
             let i = w.index();
-            let (word, col) = if c.known[i] {
-                (game::react_word(k.react[i]), match k.react[i] {
-                    React::Good => Color::Green,
-                    React::Neutral => Color::Text,
-                    React::Bad => Color::Red,
-                    React::Refuse => Color::Gold,
-                })
-            } else {
-                ("unknown", Color::Dim)
-            };
+            let (word, col) = if c.known[i] { (game::react_word(k.react[i]), react_color(k.react[i])) } else { ("unknown", Color::Dim) };
             f.put(4, y, &format!("{:<8}", w.name()), Color::Text);
             f.put(14, y, word, col);
             y += 1;
@@ -570,24 +684,25 @@ impl App {
         let lines: &[(&str, Color)] = &[
             ("HOW A SHIFT WORKS", Color::Gold),
             ("", Color::Text),
-            ("Give each staff member a job: a cell and a kind of work. Then press Space.", Color::Text),
+            ("Move between rooms with the arrows. Enter on a containment room: pick who works", Color::Text),
+            ("there and how. Enter on Control or the break room (or Tab): the staff roster.", Color::Text),
             ("Each anomaly reacts its own way to Observe, Tend, Talk, Seal (and Extract).", Color::Text),
             ("  ✓ safe: calms it and pays   · harmless   ✗ dangerous: unrest +2, harm   ! nerve", Color::Text),
-            ("You only know a reaction once someone has tried it, or research reveals it.", Color::Text),
-            ("Observing teaches the most. At 10 research you learn its containment rule.", Color::Text),
+            ("You learn a reaction once someone tries it, or research reveals it. Observing", Color::Text),
+            ("teaches the most; at 10 research you learn its containment rule (d: its file).", Color::Text),
             ("", Color::Text),
-            ("Unrest fills the bar under each cell. A full bar is a BREACH: staff get hurt,", Color::Text),
-            ("Exposure rises, neighbours stir. Cells nobody handled well drift up overnight.", Color::Text),
-            ("☾ anomalies are worse on the night shift. Resting heals Body and Mind.", Color::Text),
+            ("The bar in each room is unrest. A full bar is a BREACH: staff get hurt, Exposure", Color::Text),
+            ("rises, neighbours stir. Rooms nobody handled well drift up overnight.", Color::Text),
+            ("☾ anomalies are worse on the night shift. Staff in the break room recover.", Color::Text),
             ("", Color::Text),
             ("Body 0: dead. Mind 0: they quit. Losing staff raises Exposure.", Color::Text),
             ("Meet the day's quota or take a strike. 3 strikes or full Exposure ends the run.", Color::Text),
-            ("Survive ten days to win. Each run deals different anomalies and staff.", Color::Text),
+            ("Survive ten days to win. New anomalies arrive and unseal more rooms.", Color::Text),
             ("", Color::Text),
             ("B.A.C.: safe and harmless work earns Data.  Collector: only Extract earns Energy.", Color::Dim),
         ];
         for (i, (t, c)) in lines.iter().enumerate() {
-            f.put(3, 2 + i, t, *c);
+            f.put(1, 2 + i, t, *c);
         }
         f.put_w(0, H - 1, W, " any key back", Color::Dim);
     }
@@ -622,6 +737,234 @@ impl App {
     }
 }
 
+/// Draws the cutaway facility. `cursor` highlights a room; `show_staff` puts workers in their rooms;
+/// `events` makes rooms flash (frame `t`).
+fn draw_facility(f: &mut Frame, g: &Game, works: Vec<Work>, cursor: Option<(usize, usize)>, show_staff: bool, events: Option<&[(usize, Outcome)]>, t: u32) {
+    let wall = Color::Dim;
+    // Vertical walls per floor (x positions); floor 0 has one wide break room.
+    let walls = |floor: usize| -> Vec<usize> { if floor == 0 { vec![0, ROOM_W, COLS * ROOM_W] } else { (0..=COLS).map(|c| c * ROOM_W).collect() } };
+    let right = COLS * ROOM_W; // 75
+    let shaft_r = W - 1; // 79
+    for floor in 0..FLOORS {
+        let y0 = floor_y(floor);
+        for y in y0 + 1..y0 + FLOOR_H {
+            for x in walls(floor) {
+                f.put(x, y, "┃", wall);
+            }
+            f.put(shaft_r, y, "┃", wall);
+            f.put(SHAFT_X - 1, y, "│", Color::Dim);
+            f.put(SHAFT_X + 1, y, "│", Color::Dim);
+        }
+    }
+    // Horizontal floors with proper junctions.
+    for row in 0..=FLOORS {
+        let y = floor_y(row);
+        let full = row == 0 || row == FLOORS; // top and bottom cross the shaft
+        let end = if full { shaft_r } else { right };
+        for x in 0..=end {
+            let up = row > 0 && (walls(row - 1).contains(&x) || (x == shaft_r));
+            let down = row < FLOORS && (walls(row).contains(&x) || (x == shaft_r));
+            let left = x > 0;
+            let rightc = x < end;
+            let ch = junction(up, down, left, rightc);
+            f.put(x, y, &ch.to_string(), wall);
+        }
+        if !full {
+            // the shaft opening on each floor
+            f.put(SHAFT_X - 1, y, "│", Color::Dim);
+            f.put(SHAFT_X + 1, y, "│", Color::Dim);
+            f.put(shaft_r, y, "┃", wall);
+        }
+    }
+    f.put(SHAFT_X, TOP + 1, "▲", Color::Dim);
+    f.put(SHAFT_X, BOTTOM - 1, "▼", Color::Dim);
+
+    // Control room
+    let y0 = floor_y(0);
+    f.put(2, y0 + 1, "CONTROL", Color::Gold);
+    f.put(2, y0 + 2, &format!("{} · {}", g.side.output(), if g.shift == Shift::Night { "night" } else { "day" }), Color::Dim);
+    f.put(2, y0 + 3, &format!("◉ {} staff", g.active_staff().count()), Color::Dim);
+    // Break room: whoever rests (or everyone, while walking out)
+    f.put(ROOM_W + 2, y0 + 1, "BREAK ROOM", Color::Gold);
+    let mut k = 0;
+    for (_, s) in g.active_staff() {
+        let resting = s.assign.is_none() || s.lost_next;
+        if show_staff && !resting {
+            continue;
+        }
+        if !show_staff && !resting {
+            k += 1; // their spot is empty: they're walking
+            continue;
+        }
+        let (x, y) = break_spot(k);
+        if y < y0 + FLOOR_H {
+            let first: String = s.name.split(' ').next().unwrap_or("").chars().take(6).collect();
+            f.put(x, y, &format!("☺{first}"), if s.lost_next { Color::Red } else { Color::Text });
+        }
+        k += 1;
+    }
+
+    // Containment rooms
+    for slot in 0..SLOTS {
+        let (floor, col) = slot_pos(slot);
+        let x0 = col * ROOM_W + 1;
+        let y0 = floor_y(floor);
+        let Some(c) = g.cells.get(slot) else {
+            let next = slot == g.cells.len();
+            for y in y0 + 1..y0 + FLOOR_H {
+                f.put(x0, y, &"░".repeat(ROOM_W - 1), Color::Dim);
+            }
+            f.put(x0 + 6, y0 + 2, if next { " next arrival " } else { "    sealed    " }, Color::Dim);
+            continue;
+        };
+        let k = c.kind;
+        let name = k.name.strip_prefix("The ").unwrap_or(k.name);
+        let tcol = match k.threat {
+            0..=1 => Color::Green,
+            2 => Color::Blue,
+            3 => Color::Gold,
+            _ => Color::Red,
+        };
+        let mut x = f.put(x0, y0 + 1, &format!("{} ", data::icon(k.id)), tcol);
+        x = f.put(x, y0 + 1, &format!("#{} ", k.id), Color::Dim);
+        let room = x0 + ROOM_W - 1;
+        let name_w = room.saturating_sub(x + if k.nocturnal { 2 } else { 0 });
+        f.put_w(x, y0 + 1, name_w, name, Color::Text);
+        if k.nocturnal {
+            f.put(room - 1, y0 + 1, "☾", Color::Violet);
+        }
+        // workers
+        if show_staff {
+            let workers: Vec<(String, Work, bool)> = g
+                .active_staff()
+                .filter_map(|(_, s)| s.assign.filter(|a| a.0 == slot && !s.lost_next).map(|a| (s.name.clone(), a.1, s.body <= 1 || s.mind <= 1)))
+                .collect();
+            for (i, (n, w, weak)) in workers.iter().take(2).enumerate() {
+                let first: String = n.split(' ').next().unwrap_or("").chars().take(6).collect();
+                let (wx, wy) = worker_spot(slot, i);
+                let cx = f.put(wx, wy, &format!("☺{first}"), if *weak { Color::Red } else { Color::Bright });
+                f.put(cx, wy, &format!("·{}", w.short()), Color::Blue);
+            }
+            if workers.len() > 2 {
+                f.put(x0 + 22, y0 + 2, &format!("+{}", workers.len() - 2), Color::Blue);
+            }
+        }
+        // unrest and known reactions
+        let near = c.unrest + 1 >= c.limit();
+        let mut x = f.put(x0, y0 + 3, &meter(c.unrest, c.limit(), c.limit()), if near { Color::Red } else { Color::Dim });
+        x += 1;
+        for w in &works {
+            let i = w.index();
+            let (mark, col) = if !c.known[i] {
+                ('?', Color::Dim)
+            } else {
+                match k.react[i] {
+                    React::Good => ('✓', Color::Green),
+                    React::Neutral => ('·', Color::Text),
+                    React::Bad => ('✗', Color::Red),
+                    React::Refuse => ('!', Color::Gold),
+                }
+            };
+            x = f.put(x, y0 + 3, &w.key().to_ascii_uppercase().to_string(), Color::Dim);
+            x = f.put(x, y0 + 3, &mark.to_string(), col);
+        }
+        if c.rule_known {
+            f.put(room - 1, y0 + 3, "◆", Color::Gold);
+        }
+        // flashes after a shift
+        if let Some(events) = events {
+            let worst = events.iter().filter(|(ci, _)| *ci == slot).map(|(_, o)| *o).max_by_key(|o| match o {
+                Outcome::Neutral => 0,
+                Outcome::Good => 1,
+                Outcome::Bad => 2,
+                Outcome::Breach => 3,
+            });
+            if let Some(o) = worst {
+                let on = t % 4 < 2;
+                match o {
+                    Outcome::Breach if on => {
+                        for y in y0 + 1..y0 + FLOOR_H {
+                            f.put(x0, y, &"▓".repeat(ROOM_W - 1), Color::Red);
+                        }
+                        f.put(x0 + 8, y0 + 2, " BREACH ", Color::Bright);
+                    }
+                    Outcome::Breach => room_border(f, col, floor, Color::Red),
+                    Outcome::Bad => room_border(f, col, floor, if on { Color::Red } else { Color::Dim }),
+                    Outcome::Good => room_border(f, col, floor, if on { Color::Green } else { Color::Dim }),
+                    Outcome::Neutral => {}
+                }
+            }
+        }
+    }
+    if let Some((floor, col)) = cursor {
+        let col = if floor == 0 { col.min(1) } else { col };
+        room_border(f, col, floor, Color::Gold);
+    }
+}
+
+/// Redraws one room's walls in a color (the cursor, or a flash).
+fn room_border(f: &mut Frame, col: usize, floor: usize, color: Color) {
+    let (x0, x1) = if floor == 0 && col == 1 { (ROOM_W, COLS * ROOM_W) } else { (col * ROOM_W, (col + 1) * ROOM_W) };
+    let y0 = floor_y(floor);
+    let y1 = y0 + FLOOR_H;
+    for x in x0..=x1 {
+        for y in [y0, y1] {
+            let ch = f.cells[y * W + x].0;
+            f.put(x, y, &ch.to_string(), color);
+        }
+    }
+    for y in y0..=y1 {
+        for x in [x0, x1] {
+            let ch = f.cells[y * W + x].0;
+            f.put(x, y, &ch.to_string(), color);
+        }
+    }
+}
+
+fn junction(up: bool, down: bool, left: bool, right: bool) -> char {
+    match (up, down, left, right) {
+        (false, true, false, true) => '┏',
+        (false, true, true, false) => '┓',
+        (true, false, false, true) => '┗',
+        (true, false, true, false) => '┛',
+        (true, true, false, true) => '┣',
+        (true, true, true, false) => '┫',
+        (false, true, true, true) => '┳',
+        (true, false, true, true) => '┻',
+        (true, true, true, true) => '╋',
+        (true, true, false, false) => '┃',
+        _ => '━',
+    }
+}
+
+/// A walking path: along the break room to the shaft, down the shaft, then into the room.
+fn walk_path(from: (usize, usize), to: (usize, usize)) -> Vec<(usize, usize)> {
+    let mut path = vec![from];
+    let (mut x, mut y) = from;
+    while x != SHAFT_X {
+        x = if x < SHAFT_X { x + 1 } else { x - 1 };
+        path.push((x, y));
+    }
+    while y != to.1 {
+        y = if y < to.1 { y + 1 } else { y - 1 };
+        path.push((x, y));
+    }
+    while x != to.0 {
+        x = if x < to.0 { x + 1 } else { x - 1 };
+        path.push((x, y));
+    }
+    path
+}
+
+fn react_color(r: React) -> Color {
+    match r {
+        React::Good => Color::Green,
+        React::Neutral => Color::Text,
+        React::Bad => Color::Red,
+        React::Refuse => Color::Gold,
+    }
+}
+
 fn tone_color(t: Tone) -> Color {
     match t {
         Tone::Info => Color::Text,
@@ -641,19 +984,74 @@ mod tests {
         }
     }
 
+    fn settle(app: &mut App) {
+        while app.tick() {}
+    }
+
     #[test]
-    fn title_to_assignment_to_shift() {
+    fn assign_from_a_room_then_animate_a_shift() {
         let mut app = App::new(11);
-        press(&mut app, &[Key::Enter]);
-        assert!(app.game.is_some());
-        // staff 0 → cell 0 → Observe
-        press(&mut app, &[Key::Enter, Key::Enter, Key::Char('o')]);
+        press(&mut app, &[Key::Enter]); // start (B.A.C.)
+        assert_eq!(app.cur, (1, 0)); // first containment room
+        press(&mut app, &[Key::Enter, Key::Enter, Key::Char('o')]); // first staff → Observe
         assert_eq!(app.game.as_ref().unwrap().staff[0].assign, Some((0, Work::Observe)));
-        press(&mut app, &[Key::Char(' ')]);
-        assert_eq!(app.game.as_ref().unwrap().shift, Shift::Afternoon);
         let text = app.render().text();
-        assert!(text.contains("REACH BRANCH"));
-        assert!(text.contains("AFTERNOON shift"));
+        assert!(text.contains("CONTROL") && text.contains("BREAK ROOM"));
+        assert!(text.contains("·Obs"));
+        press(&mut app, &[Key::Char(' ')]);
+        assert!(app.animating());
+        assert!(app.render().text().contains("☺"));
+        settle(&mut app);
+        assert!(!app.animating());
+        assert_eq!(app.game.as_ref().unwrap().shift, Shift::Afternoon);
+    }
+
+    #[test]
+    fn living_staff_have_distinct_first_names() {
+        for seed in 0..40 {
+            let mut g = Game::new(seed, Side::Bureau);
+            for _ in 0..4 {
+                g.funds = 99;
+                let _ = g.hire();
+            }
+            let firsts: Vec<&str> = g.active_staff().map(|(_, s)| s.name.split(' ').next().unwrap()).collect();
+            let mut d = firsts.clone();
+            d.sort();
+            d.dedup();
+            assert_eq!(d.len(), firsts.len(), "seed {seed}: {firsts:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_skips_the_animation() {
+        let mut app = App::new(4);
+        press(&mut app, &[Key::Enter, Key::Char(' ')]);
+        assert!(app.animating());
+        press(&mut app, &[Key::Char('x')]);
+        assert!(!app.animating());
+    }
+
+    #[test]
+    fn cursor_moves_between_rooms_and_sealed_rooms_say_so() {
+        let mut app = App::new(9);
+        press(&mut app, &[Key::Enter, Key::Up]);
+        assert_eq!(app.cur.0, 0);
+        press(&mut app, &[Key::Enter]);
+        assert!(app.render().text().contains("Staff roster"));
+        press(&mut app, &[Key::Esc, Key::Down, Key::Down, Key::Down, Key::Enter]); // a sealed room
+        assert!(app.render().text().contains("sealed"));
+    }
+
+    #[test]
+    fn walls_join_cleanly() {
+        let mut app = App::new(2);
+        press(&mut app, &[Key::Enter]);
+        let f = app.render();
+        assert_eq!(f.cells[TOP * W].0, '┏');
+        assert_eq!(f.cells[TOP * W + W - 1].0, '┓');
+        assert_eq!(f.cells[BOTTOM * W].0, '┗');
+        assert_eq!(f.cells[floor_y(1) * W + ROOM_W].0, '╋');
+        assert_eq!(f.cells[floor_y(1) * W + 2 * ROOM_W].0, '┳'); // the break room has no wall here
     }
 
     #[test]
@@ -667,20 +1065,20 @@ mod tests {
     }
 
     #[test]
-    fn every_screen_renders_without_panicking() {
+    fn every_screen_renders_through_a_whole_run() {
         let mut app = App::new(3);
         let _ = app.render();
         press(&mut app, &[Key::Enter]);
-        for k in [Key::Char('?'), Key::Esc, Key::Char('l'), Key::Esc, Key::Tab, Key::Enter, Key::Right, Key::Esc] {
+        for k in [Key::Char('?'), Key::Esc, Key::Char('l'), Key::Esc, Key::Tab, Key::Esc, Key::Char('d'), Key::Right, Key::Esc] {
             app.key(k);
             let _ = app.render();
         }
-        // play idle until the run ends, rendering each step
-        for _ in 0..60 {
+        for _ in 0..80 {
             app.key(Key::Char('c')); // leave the shop if open (does nothing elsewhere)
             app.key(Key::Char(' '));
-            let f = app.render();
-            assert_eq!(f.cells.len(), W * H);
+            while app.tick() {
+                assert_eq!(app.render().cells.len(), W * H);
+            }
             if app.game.as_ref().is_some_and(|g| g.over.is_some()) {
                 break;
             }
