@@ -1,0 +1,63 @@
+# Reach Branch
+
+A containment-management roguelike that runs in a terminal, and in the browser through WebAssembly. You run a branch in the Ashen Reach of Veridion, the world of my [VeilNet](https://github.com/Joeeeemamaa) project: ten days, three shifts a day, and a handful of anomalies whose rules you have to learn before they cost you your staff.
+
+```
+ REACH BRANCH │ B.A.C. Sable Annex │ Day 1/10 · AFTERNOON shift
+ Data 2/6  Funds 20  Exposure ▱▱▱▱▱▱▱▱▱▱ 0/10  Strikes ···
+────────────────────────────────────────────────────────────────────────────────
+ CELLS                                          STAFF
+ #0731 The Wrong Number           T2 ○         Iven Vey Curious
+   ▱▱▱▱ O· T· K? S? ◆1                 ☾        B▰▰▰▱▱ M▰▰▰▱▱ Obs #0731
+ #5167 The Hollow Guest           T2 ○         Tamsin Calder Steady
+   ▱▱▱▱ O? T· K? S? ◆1                          B▰▰▰▰▱ M▰▰▰▰▰ Tend #5167
+ #0466 The Man Who Talks Too Slow T3 ○        ▸Yara Renshaw Curious
+   ▱▱▱▱ O? T? K? S?                             B▰▰▰▰▰ M▰▰▰▰▰ rest
+────────────────────────────────────────────────────────────────────────────────
+ Iven Vey: Observe on The Wrong Number. Nothing happens.
+ Notes on The Wrong Number: Tend would be harmless.
+```
+
+## How it plays
+
+- **Pick a side each run.** As a **B.A.C. branch director** you contain and study, and the Patrons pay for Data. As a **Skarn Works site lead** you harvest the anomalies for "energy", which only extraction earns.
+- **Every shift**, give each staff member a cell and a kind of work: **Observe**, **Tend**, **Talk**, **Seal**, or **Extract** (collectors only). Then press Space.
+- **Every anomaly reacts its own way.** Tending the Static Man keeps his signal stable; talking to him is a mistake. The Drink and the Mirror Nurse must be refused out loud, which takes nerve. Answer the Wrong Number twice and you lose that person. The Archive Cat only gets dangerous if you corner it.
+- **You start knowing nothing.** A reaction is learned when someone tries it, or when research reveals it. Observing teaches the most; at 10 research you learn the anomaly's containment rule.
+- **Unrest** builds when work goes wrong, at night for nocturnal anomalies, and overnight for cells nobody handled well. A full bar is a **breach**: staff get hurt, Exposure rises, neighbours stir.
+- **Staff** have Body and Mind. At 0 Body they die, at 0 Mind they quit, and either one raises Exposure. Resting heals; funds buy new hires, treatment and reinforcements.
+- **Meet the daily quota** or take a strike. Three strikes or full Exposure ends the run. Survive ten days to win. Each run deals different anomalies, staff and events, from a seed you can replay.
+
+The anomalies come from my B.A.C. compendium for Veridion (the Static Man, the Mirror Nurse, the Drink, the Menders, the Red-Eyed Sleeper…), with two written for the game: the Lantern Moth and the Second Shift. Their in-game reactions follow each record's rules.
+
+## Run it
+
+**Terminal** (Windows Terminal, macOS Terminal, any Linux terminal; at least 80×25):
+
+```
+cargo run --release            # a random run
+cargo run --release -- 42      # replay seed 42
+```
+
+Keys: ↑↓ pick · Tab switch between staff and cells · Enter assign or open a file · r rest · Space next shift · l log · ? help · Esc back.
+
+**Browser:**
+
+```
+rustup target add wasm32-unknown-unknown
+./build-web.sh                 # builds web/reach_branch.wasm
+npx serve web                  # or any static file server
+```
+
+## How it's built
+
+- **Rust, no dependencies.** The terminal front end talks to the Windows console API directly (and `stty` on macOS/Linux) for raw keys, and draws with ANSI escape codes.
+- **One core, two front ends.** `game.rs` holds the rules, `ui.rs` the screens, and both render into one 80×25 grid of styled characters (`frame.rs`). The terminal prints it; the browser draws it on a canvas, one character per cell, so symbols never shift the columns.
+- **Tiny WebAssembly.** The web build is about 75 KB, with four plain exported functions (`rb_start`, `rb_key`, `rb_render`, `rb_out_ptr`) and no JavaScript glue generator.
+- **Seeded and tested.** A small xorshift generator makes every run replayable; tests cover the reactions, breaches, refusing, research unlocks, every screen, and that the same seed replays the same run.
+
+## Credits
+
+Game, code and the Veridion setting by Joeeeemamaa. Inspired by the containment-management genre; all anomalies, names and art are original.
+
+MIT License.
