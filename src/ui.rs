@@ -8,6 +8,7 @@ use crate::arrivals::{self, NEIGHBOURS};
 use crate::chamber::{self, STIMULI};
 use crate::data::{self, React, Work, WORKS};
 use crate::frame::{meter, wrap, Color, Frame, H, W};
+use crate::people::Strain;
 use crate::game::{self, Ending, Game, Mood, Outcome, Response, Shift, Side, Tone, DAYS, EXPOSURE_MAX, STAT_MAX, STRIKES_MAX};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +36,8 @@ enum Screen {
     /// The test chamber (the session itself is in game.test).
     Test { sel: usize },
     Dossier { cell: usize },
+    /// Someone breaks, or doesn't (game.moments, first one).
+    Moment,
     /// Something is loose: who acts (roster position) and what they do (STIMULI, then Hold).
     Breach { who: usize, act: usize },
     /// Choose one of the sealed files, then a room for it (with the map cursor).
@@ -162,7 +165,11 @@ impl App {
     /// Goes to a screen, unless a breach has to be dealt with first.
     fn go(&mut self, next: Screen) {
         let g = self.game.as_ref();
-        if g.is_some_and(|g| g.over.is_some()) {
+        if g.is_some_and(|g| !g.moments.is_empty()) {
+            self.next = next;
+            self.pulse = 14;
+            self.screen = Screen::Moment;
+        } else if g.is_some_and(|g| g.over.is_some()) {
             self.screen = Screen::Over;
         } else if g.is_some_and(|g| !g.escapes.is_empty()) {
             self.next = next;
@@ -293,6 +300,15 @@ impl App {
                     }
                     Key::Esc | Key::Left | Key::Tab => self.screen = Screen::Main,
                     _ => {}
+                }
+            }
+            Screen::Moment => {
+                if self.pulse > 0 {
+                    self.pulse = 0; // skips the wait
+                } else if matches!(k, Key::Enter | Key::Char(' ') | Key::Esc) {
+                    self.g().moments.remove(0);
+                    let next = std::mem::replace(&mut self.next, Screen::Main);
+                    self.go(next);
                 }
             }
             Screen::Test { sel } => self.key_test(k, sel),
@@ -560,6 +576,7 @@ impl App {
                 }
                 match s {
                     Screen::Place { .. } | Screen::Breach { .. } => {}
+                    Screen::Moment => self.draw_moment(&mut f),
                     Screen::PickStaff { cell, sel } => self.draw_pick_staff(&mut f, *cell, *sel),
                     Screen::PickTester { cell, sel } => self.draw_pick_tester(&mut f, *cell, *sel),
                     Screen::PickCell { staff, sel } => self.draw_pick_cell(&mut f, *staff, *sel),
@@ -673,7 +690,10 @@ impl App {
         let s = &g.staff[si];
         f.put(x, y, if sel { "▸" } else { " " }, Color::Gold);
         f.put_w(x + 1, y, 17, &s.name, if sel { Color::Bright } else { Color::Text });
-        f.put_w(x + 18, y, 8, s.trait_.name(), Color::Dim);
+        match s.strain {
+            Some(st) => f.put_w(x + 17, y, 9, st.name(), strain_color(st)),
+            None => f.put_w(x + 18, y, 8, s.trait_.name(), Color::Dim),
+        }
         let bc = if s.body <= 1 { Color::Red } else { Color::Text };
         let mc = if s.mind <= 1 { Color::Red } else { Color::Text };
         let mut cx = f.put(x + 26, y, "B", Color::Dim);
@@ -693,6 +713,8 @@ impl App {
         f.put(cx + 1, y, &job, col);
         if s.host {
             f.put(cx + 12, y, "host", Color::Red);
+        } else if let Some(fr) = s.friend {
+            f.put(cx + 12, y, &format!("♥{}", g.staff[fr].name.split(' ').next().unwrap_or("")), Color::Violet);
         }
         if sel {
             f.highlight(x, y, 66);
@@ -878,6 +900,26 @@ impl App {
         f.put_w(0, H - 1, W, " ↑↓ or letter to choose · Enter confirm · Esc back", Color::Dim);
     }
 
+    /// Someone's Mind has run out. A pause, then how they take it.
+    fn draw_moment(&self, f: &mut Frame) {
+        let Some(m) = self.game.as_ref().and_then(|g| g.moments.first()) else { return };
+        let first = m.name.split(' ').next().unwrap_or("");
+        let waiting = self.pulse > 0;
+        let col = if waiting { Color::Text } else { strain_color(m.strain) };
+        f.panel(10, 7, 60, 9, &m.name, col);
+        f.put(13, 9, &format!("{first} has reached the end of their rope{}", ".".repeat(((14 - self.pulse.min(14)) / 4 + 1) as usize)), Color::Text);
+        if !waiting {
+            f.put(13, 11, &m.strain.name().to_uppercase(), col);
+            for (i, l) in wrap(&m.strain.moment().replace("{w}", first), 54).iter().take(2).enumerate() {
+                f.put(13, 12 + i, l, Color::Bright);
+            }
+            f.put_w(0, H - 1, W, &format!(" {}", m.strain.effect()), Color::Dim);
+            f.put(66, H - 1, "Enter: go on", Color::Gold);
+        } else {
+            f.put_w(0, H - 1, W, "", Color::Dim);
+        }
+    }
+
     /// The loose anomaly on the map, and what to do about it underneath.
     fn draw_breach(&self, f: &mut Frame, who: usize, act: usize) {
         let g = self.game.as_ref().unwrap();
@@ -891,7 +933,7 @@ impl App {
                 f.put(x, floor_y(fl) + 2, if fl == 0 { "«" } else if co < COLS - 1 { "»" } else { "↑" }, Color::Red);
             }
             room_border(f, col, floor, if self.pulse % 2 == 0 { Color::Red } else { Color::Bright });
-            let (x, w) = if floor == 0 && col == 1 { (ROOM_W * 2, 12) } else { (col * ROOM_W + 7, 12) };
+            let (x, w) = if floor == 0 && col == 1 { (COLS * ROOM_W - 16, 12) } else { (col * ROOM_W + 13, 12) };
             f.put_w(x, floor_y(floor) + 2, w, &format!(" {0} LOOSE {0} ", data::icon(k.id)), Color::Red);
         }
         let y = BOTTOM + 1;
@@ -908,7 +950,10 @@ impl App {
                 let x = f.put(1, y + 1, "◂ ", Color::Gold);
                 let x = f.put(x, y + 1, &s.name, if ready { Color::Bright } else { Color::Dim });
                 let x = f.put(x, y + 1, " ▸ ", Color::Gold);
-                let x = f.put(x, y + 1, s.trait_.name(), Color::Dim);
+                let x = match s.strain {
+                    Some(st) => f.put(x, y + 1, st.name(), strain_color(st)),
+                    None => f.put(x, y + 1, s.trait_.name(), Color::Dim),
+                };
                 let x = f.put(x + 1, y + 1, "B", Color::Dim);
                 let x = f.put(x, y + 1, &meter(s.body, STAT_MAX, STAT_MAX), if s.body <= 1 { Color::Red } else { Color::Text });
                 let x = f.put(x + 1, y + 1, "M", Color::Dim);
@@ -956,7 +1001,7 @@ impl App {
         let hint = match e.result {
             Some(true) => " Contained. Enter: carry on",
             Some(false) => " It got out. Enter: carry on",
-            None => " ←→ who · ↑↓ what · Enter do it · ▼ calms · ▲ angers · Hold: stops it, hurts them",
+            None => " ←→ who · ↑↓ what · Enter do it · ▼ calms ▲ angers · Hold stops it but hurts",
         };
         f.put_w(0, H - 1, W, hint, if e.result.is_some() { Color::Gold } else { Color::Dim });
     }
@@ -1257,7 +1302,7 @@ fn draw_facility(f: &mut Frame, g: &Game, works: Vec<Work>, cursor: Option<(usiz
         let (x, y) = break_spot(k);
         if y < y0 + FLOOR_H {
             let first: String = s.name.split(' ').next().unwrap_or("").chars().take(6).collect();
-            f.put(x, y, &format!("☺{first}"), if s.lost_next { Color::Red } else { Color::Text });
+            f.put(x, y, &format!("☺{first}"), if s.lost_next { Color::Red } else { s.strain.map_or(Color::Text, strain_color) });
         }
         k += 1;
     }
@@ -1288,7 +1333,7 @@ fn draw_facility(f: &mut Frame, g: &Game, works: Vec<Work>, cursor: Option<(usiz
         }
         // workers
         if show_staff {
-            let workers: Vec<(String, &str, bool)> = g
+            let workers: Vec<(String, &str, Color)> = g
                 .active_staff()
                 .filter_map(|(_, s)| {
                     let job = match (s.tested, s.assign) {
@@ -1296,13 +1341,16 @@ fn draw_facility(f: &mut Frame, g: &Game, works: Vec<Work>, cursor: Option<(usiz
                         (None, Some((ci, w))) if !s.lost_next => (ci, w.short()),
                         _ => return None,
                     };
-                    (Some(job.0) == cell).then(|| (s.name.clone(), job.1, s.body <= 1 || s.mind <= 1))
+                    (Some(job.0) == cell).then(|| {
+                        let weak = s.body <= 1 || s.mind <= 1;
+                        (s.name.clone(), job.1, if weak { Color::Red } else { s.strain.map_or(Color::Bright, strain_color) })
+                    })
                 })
                 .collect();
-            for (i, (n, w, weak)) in workers.iter().take(2).enumerate() {
+            for (i, (n, w, col)) in workers.iter().take(2).enumerate() {
                 let first: String = n.split(' ').next().unwrap_or("").chars().take(6).collect();
                 let (wx, wy) = worker_spot(slot, i);
-                let cx = f.put(wx, wy, &format!("☺{first}"), if *weak { Color::Red } else { Color::Bright });
+                let cx = f.put(wx, wy, &format!("☺{first}"), *col);
                 f.put(cx, wy, &format!("·{w}"), if *w == "Test" { Color::Violet } else { Color::Blue });
             }
             if workers.len() > 2 {
@@ -1414,6 +1462,10 @@ fn walk_path(from: (usize, usize), to: (usize, usize)) -> Vec<(usize, usize)> {
         path.push((x, y));
     }
     path
+}
+
+fn strain_color(s: Strain) -> Color {
+    if s == Strain::Resolute { Color::Gold } else { Color::Violet }
 }
 
 fn threat_color(threat: u8) -> Color {
@@ -1553,7 +1605,7 @@ mod tests {
             }
             press(&mut app, &[Key::Esc]);
             for _ in 0..40 {
-                if matches!(app.screen, Screen::Breach { .. }) {
+                if matches!(app.screen, Screen::Breach { .. } | Screen::Moment) {
                     press(&mut app, &[Key::Enter, Key::Down]);
                     settle(&mut app);
                 }
@@ -1622,7 +1674,13 @@ mod tests {
         let mut breaches = 0;
         app.g().cells[0].unrest = 9; // the first shift ends in a breach
         for _ in 0..80 {
-            while matches!(app.screen, Screen::Breach { .. }) {
+            while matches!(app.screen, Screen::Breach { .. } | Screen::Moment) {
+                if app.screen == Screen::Moment {
+                    settle(&mut app);
+                    assert!(app.render().text().contains("end of their rope"));
+                    press(&mut app, &[Key::Enter]);
+                    continue;
+                }
                 assert!(app.render().text().contains("BREACH"));
                 press(&mut app, &[Key::Enter, Key::Down]);
                 settle(&mut app);

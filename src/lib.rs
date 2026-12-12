@@ -7,6 +7,7 @@ pub mod chamber;
 pub mod data;
 pub mod frame;
 pub mod game;
+pub mod people;
 pub mod rng;
 pub mod ui;
 

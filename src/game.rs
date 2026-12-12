@@ -3,6 +3,7 @@
 use crate::arrivals::NEIGHBOURS;
 use crate::chamber::{self, Stimulus};
 use crate::data::{self, Contain, Harm, Kind, React, Special, Trait, Work, KINDS, TRAITS, WORKS};
+use crate::people::{self, Strain};
 use crate::rng::Rng;
 
 pub const DAYS: u8 = 10;
@@ -16,6 +17,8 @@ pub const REINFORCE_COST: i32 = 8;
 pub const RESEARCH_STEPS: [u8; 3] = [3, 6, 10];
 /// Stimuli in one test session (one more for the Curious).
 pub const TEST_STEPS: u8 = 6;
+/// Shifts spent together before two people become friends.
+pub const FRIENDSHIP: u8 = 5;
 /// Containment rooms: three floors of three.
 pub const ROOMS: usize = 9;
 /// Files to choose from when something new arrives.
@@ -85,6 +88,10 @@ pub struct Staff {
     pub tested: Option<usize>,
     /// Skips the next shift (lost hours).
     pub lost_next: bool,
+    /// How they're taking it, once their Mind has run out.
+    pub strain: Option<Strain>,
+    /// Staff index of their friend.
+    pub friend: Option<usize>,
     /// Kept alive by a mender.
     pub host: bool,
     /// Anomaly ids this person has already answered (The Wrong Number).
@@ -208,6 +215,10 @@ pub struct Game {
     /// Room outcomes from the last shift, in order.
     pub events: Vec<(usize, Outcome)>,
     pub test: Option<Test>,
+    /// Moments waiting to be shown.
+    pub moments: Vec<Moment>,
+    /// Shifts pairs of people have spent together.
+    bonds: Vec<((usize, usize), u8)>,
     /// Breaches waiting to be played out, the current one first.
     pub escapes: Vec<Escape>,
     /// Sealed files waiting for a choice.
@@ -216,6 +227,13 @@ pub struct Game {
     pub seen: Vec<bool>,
     /// The chamber has been used this shift.
     pub chamber_used: bool,
+}
+
+/// A moment worth stopping the game for: someone breaks, or doesn't.
+#[derive(Clone, Debug)]
+pub struct Moment {
+    pub name: String,
+    pub strain: Strain,
 }
 
 /// An anomaly loose in the facility. It moves one room a turn towards the way out, and the branch
@@ -280,7 +298,7 @@ impl Game {
         let cells = start.iter().enumerate().map(|(i, id)| Cell::new(data::kind(id), i)).collect();
         let mut g = Game {
             seed, side, day: 1, shift: Shift::Morning, cells, staff: Vec::new(), output: 0, total_output: 0,
-            funds: 20, exposure: 0, strikes: 0, log: Vec::new(), pool, over: None, rng, events: Vec::new(), test: None, chamber_used: false, escapes: Vec::new(), offers: Vec::new(), seen: vec![false; NEIGHBOURS.len()],
+            funds: 20, exposure: 0, strikes: 0, log: Vec::new(), pool, over: None, rng, events: Vec::new(), test: None, chamber_used: false, moments: Vec::new(), bonds: Vec::new(), escapes: Vec::new(), offers: Vec::new(), seen: vec![false; NEIGHBOURS.len()],
         };
         for _ in 0..4 {
             g.add_staff();
@@ -323,7 +341,7 @@ impl Game {
         let body = 3 + self.rng.below(3) as u8;
         let mind = 3 + self.rng.below(3) as u8;
         self.staff.push(Staff {
-            name, trait_, body, body_max: body, mind, mind_max: mind, assign: None, tested: None, lost_next: false, host: false,
+            name, trait_, body, body_max: body, mind, mind_max: mind, assign: None, tested: None, lost_next: false, strain: None, friend: None, host: false,
             answered: Vec::new(), gone: None,
         });
     }
@@ -371,7 +389,7 @@ impl Game {
         }
         self.events.clear();
         self.say(format!("── Day {} · {} shift ──", self.day, self.shift.name()), Tone::Info);
-        let mut worked: Vec<usize> = Vec::new();
+        self.spend_time_together();
         for si in 0..self.staff.len() {
             if self.staff[si].gone.is_some() {
                 continue;
@@ -390,9 +408,26 @@ impl Game {
                     let s = &mut self.staff[si];
                     s.body = (s.body + 1).min(s.body_max);
                     s.mind = (s.mind + 1).min(s.mind_max);
+                    let better = s.mind == s.mind_max && s.strain.is_some_and(|x| x != Strain::Resolute);
+                    if better {
+                        s.strain = None;
+                        let n = s.name.clone();
+                        self.say(format!("{n} slept, and is more like themselves again."), Tone::Good);
+                    }
                 }
                 Some((ci, w)) => {
-                    worked.push(ci);
+                    let mut w = w;
+                    let strain = self.staff[si].strain;
+                    let n = self.staff[si].name.clone();
+                    if strain == Some(Strain::Paranoid) && self.rng.chance(30) {
+                        self.say(format!("{n} won't go in. They spend the shift counting doors."), Tone::Bad);
+                        continue;
+                    }
+                    if strain == Some(Strain::Reckless) && self.rng.chance(30) {
+                        let last = if self.side == Side::Collector { 5 } else { 4 };
+                        w = WORKS[self.rng.below(last) as usize];
+                        self.say(format!("{n} has their own idea of what this room needs."), Tone::Event);
+                    }
                     self.work(si, ci, w);
                 }
             }
@@ -414,6 +449,7 @@ impl Game {
             s.tested = None;
         }
         self.chamber_used = false;
+        self.chatter();
         self.check_over();
         if self.over.is_some() {
             return;
@@ -451,7 +487,7 @@ impl Game {
             };
         }
 
-        // Research: everyone learns something, observers most.
+        // Research: everyone learns something, observers most (the withdrawn don't write it down).
         let t = self.staff[si].trait_;
         let mut gain = 1;
         if w == Work::Observe {
@@ -514,7 +550,9 @@ impl Game {
             React::Neutral => Outcome::Neutral,
             _ => Outcome::Bad,
         }));
-        self.research(ci, gain);
+        if self.staff[si].strain != Some(Strain::Withdrawn) {
+            self.research(ci, gain);
+        }
     }
 
     /// The offer has to be refused out loud. Some(true) if they do, None if it takes them.
@@ -522,7 +560,12 @@ impl Game {
         let kind = self.cells[ci].kind;
         let s = &self.staff[si];
         let name = s.name.clone();
-        let nerve = s.mind as i32 + if s.trait_ == Trait::Steady { 1 } else { 0 } - if self.shift == Shift::Night { 1 } else { 0 };
+        let nerve = s.mind as i32 + if s.trait_ == Trait::Steady { 1 } else { 0 } - if self.shift == Shift::Night { 1 } else { 0 }
+            + match s.strain {
+                Some(Strain::Resolute) => 1,
+                Some(Strain::Withdrawn) => -1,
+                _ => 0,
+            };
         if nerve >= 4 {
             self.say(format!("{name} refuses {} clearly, out loud. It withdraws.", kind.name), Tone::Good);
             Some(true)
@@ -746,7 +789,8 @@ impl Game {
 
     fn hurt(&mut self, si: usize, ci: usize, amount: u8, harm: Harm) {
         let s = &mut self.staff[si];
-        let amount = if s.trait_ == Trait::Tough { amount.saturating_sub(1) } else { amount };
+        let spared = (s.trait_ == Trait::Tough) as u8 + (s.strain == Some(Strain::Resolute)) as u8;
+        let amount = amount.saturating_sub(spared);
         if amount == 0 {
             return;
         }
@@ -764,10 +808,82 @@ impl Game {
                 self.say(format!("{name} is dead."), Tone::Bad);
                 self.lose(si, "died on shift");
             }
+        } else if s.mind == 0 && s.strain.is_none_or(|x| x == Strain::Resolute) {
+            self.strain(si);
         } else if s.mind == 0 {
             self.say(format!("{name} breaks down and leaves the branch."), Tone::Bad);
             self.lose(si, "broke down");
         }
+    }
+
+    /// Their Mind ran out for the first time: most people break. Some find something left.
+    fn strain(&mut self, si: usize) {
+        let s = &self.staff[si];
+        let odds = match (s.strain, s.trait_) {
+            (Some(_), _) => 0, // not twice
+            (None, Trait::Steady) => 45,
+            _ => 25,
+        };
+        let strain = if self.rng.chance(odds) { Strain::Resolute } else { *self.rng.pick(&people::BREAKS) };
+        let s = &mut self.staff[si];
+        s.strain = Some(strain);
+        s.mind = if strain == Strain::Resolute { 3 } else { 2 }.min(s.mind_max);
+        let name = s.name.clone();
+        self.say(format!("{name} is at the end of their rope: {}.", strain.name().to_lowercase()), if strain == Strain::Resolute { Tone::Good } else { Tone::Bad });
+        self.moments.push(Moment { name, strain });
+    }
+
+    /// People who work the same room, or rest at the same time, get to know each other.
+    fn spend_time_together(&mut self) {
+        let here: Vec<(usize, Option<usize>)> =
+            self.active_staff().filter(|(_, s)| !s.lost_next && s.tested.is_none()).map(|(i, s)| (i, s.assign.map(|a| a.0))).collect();
+        for (n, &(a, at)) in here.iter().enumerate() {
+            for &(b, bt) in &here[n + 1..] {
+                if at != bt {
+                    continue;
+                }
+                if at.is_none() && self.staff[a].friend == Some(b) {
+                    for i in [a, b] {
+                        let s = &mut self.staff[i];
+                        s.mind = (s.mind + 1).min(s.mind_max);
+                    }
+                }
+                let i = self.bonds.iter().position(|x| x.0 == (a, b)).unwrap_or_else(|| {
+                    self.bonds.push(((a, b), 0));
+                    self.bonds.len() - 1
+                });
+                self.bonds[i].1 = self.bonds[i].1.saturating_add(1);
+                if self.bonds[i].1 >= FRIENDSHIP && self.staff[a].friend.is_none() && self.staff[b].friend.is_none() {
+                    self.staff[a].friend = Some(b);
+                    self.staff[b].friend = Some(a);
+                    let msg = format!("{} and {} have become friends. They rest better together.", self.staff[a].name, self.staff[b].name);
+                    self.say(msg, Tone::Good);
+                }
+            }
+        }
+    }
+
+    /// Now and then, somebody says something.
+    fn chatter(&mut self) {
+        if !self.rng.chance(45) {
+            return;
+        }
+        let here: Vec<usize> = self.active_staff().map(|(i, _)| i).collect();
+        if here.is_empty() {
+            return;
+        }
+        let si = *self.rng.pick(&here);
+        let s = &self.staff[si];
+        let (trait_, strain, friend) = (s.trait_, s.strain, s.friend);
+        let first = s.name.split(' ').next().unwrap_or("").to_string();
+        let line = match friend {
+            Some(f) if strain.is_none() && self.rng.chance(50) => {
+                let f = self.staff[f].name.split(' ').next().unwrap_or("").to_string();
+                self.rng.pick(&people::FRIEND_BARKS).replace("{f}", &f)
+            }
+            _ => self.rng.pick(people::barks(trait_, strain)).to_string(),
+        };
+        self.say(format!("{first}: \"{line}\""), Tone::Info);
     }
 
     fn lose(&mut self, si: usize, why: &str) {
@@ -776,6 +892,14 @@ impl Game {
         }
         self.staff[si].gone = Some(why.to_string());
         self.staff[si].assign = None;
+        if let Some(f) = self.staff[si].friend.take() {
+            self.staff[f].friend = None;
+            if self.staff[f].gone.is_none() {
+                let msg = format!("{} and {} were friends. {0} takes it hard.", self.staff[f].name, self.staff[si].name);
+                self.say(msg, Tone::Bad);
+                self.hurt(f, usize::MAX, 2, Harm::Mind);
+            }
+        }
         self.exposure = (self.exposure + 1).min(EXPOSURE_MAX);
         for ci in 0..self.cells.len() {
             if self.cells[ci].kind.special == Special::Roster {
@@ -1477,6 +1601,52 @@ mod tests {
         assert_eq!(g.cell_in(7), Some(3));
         assert_eq!(g.pool.len(), pool + 2); // the other two may come back
         assert!(g.offers.is_empty());
+    }
+
+    #[test]
+    fn people_break_once_before_they_leave() {
+        let mut resolute = 0;
+        for seed in 0..200 {
+            let mut g = Game::new(seed, Side::Bureau);
+            g.staff[0].trait_ = Trait::Careful;
+            g.hurt(0, 0, 9, Harm::Mind);
+            assert!(g.staff[0].gone.is_none() && g.staff[0].mind > 0);
+            assert_eq!(g.moments.len(), 1);
+            let was = g.staff[0].strain.unwrap();
+            resolute += (was == Strain::Resolute) as u32;
+            g.hurt(0, 0, 9, Harm::Mind);
+            if was == Strain::Resolute {
+                assert!(g.staff[0].strain.is_some_and(|s| s != Strain::Resolute)); // not twice
+                g.hurt(0, 0, 9, Harm::Mind);
+            }
+            assert_eq!(g.staff[0].gone.as_deref(), Some("broke down"));
+        }
+        assert!((25..80).contains(&resolute), "{resolute}");
+    }
+
+    #[test]
+    fn rest_brings_people_back() {
+        let mut g = Game::new(1, Side::Bureau);
+        g.staff[0].strain = Some(Strain::Paranoid);
+        g.staff[0].mind = g.staff[0].mind_max - 1;
+        g.run_shift();
+        assert_eq!(g.staff[0].strain, None);
+    }
+
+    #[test]
+    fn friends_form_and_grieve() {
+        let mut g = game_with(&["8840", "4418"], Side::Bureau);
+        for si in 0..2 {
+            g.assign(si, Some((0, Work::Tend))).unwrap();
+        }
+        for _ in 0..FRIENDSHIP {
+            g.run_shift();
+        }
+        assert_eq!((g.staff[0].friend, g.staff[1].friend), (Some(1), Some(0)));
+        g.staff[0].mind = 4;
+        g.staff[0].trait_ = Trait::Careful;
+        g.lose(1, "test");
+        assert_eq!((g.staff[0].friend, g.staff[0].mind), (None, 2));
     }
 
     #[test]
