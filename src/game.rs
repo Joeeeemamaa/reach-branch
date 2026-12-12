@@ -208,12 +208,59 @@ pub struct Game {
     /// Room outcomes from the last shift, in order.
     pub events: Vec<(usize, Outcome)>,
     pub test: Option<Test>,
+    /// Breaches waiting to be played out, the current one first.
+    pub escapes: Vec<Escape>,
     /// Sealed files waiting for a choice.
     pub offers: Vec<&'static str>,
     /// NEIGHBOURS entries the branch has seen happen.
     pub seen: Vec<bool>,
     /// The chamber has been used this shift.
     pub chamber_used: bool,
+}
+
+/// An anomaly loose in the facility. It moves one room a turn towards the way out, and the branch
+/// gets one action a turn to calm it or hold it back.
+#[derive(Clone, Debug)]
+pub struct Escape {
+    pub cell: usize,
+    /// Rooms left on its way, the current one first. Floor 0 is the break room (col 1) and control (col 0).
+    pub path: Vec<(usize, usize)>,
+    /// How worked up it still is. At 0 it goes back.
+    pub fury: u8,
+    pub fury_max: u8,
+    /// Who acted last turn: they need a turn to catch their breath.
+    pub tired: Option<usize>,
+    /// What was used last turn: the same thing doesn't work twice in a row.
+    pub last: Option<Stimulus>,
+    pub lines: Vec<(String, Tone)>,
+    /// Some(true) once it's back in its room, Some(false) if it got out.
+    pub result: Option<bool>,
+}
+
+/// What someone can do about a loose anomaly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Response {
+    Use(Stimulus),
+    /// Hold the door: it doesn't move this turn, and whoever holds it gets hurt.
+    Hold,
+}
+
+/// The way out from a containment room: along the floor to the shaft, up, through the break room
+/// and out past control.
+pub fn way_out(room: usize) -> Vec<(usize, usize)> {
+    let (mut floor, mut col) = (room / 3 + 1, room % 3);
+    let mut path = vec![(floor, col)];
+    while col < 2 {
+        col += 1;
+        path.push((floor, col));
+    }
+    while floor > 1 {
+        floor -= 1;
+        path.push((floor, 2));
+    }
+    path.push((0, 1));
+    path.push((0, 0));
+    path
 }
 
 impl Game {
@@ -233,7 +280,7 @@ impl Game {
         let cells = start.iter().enumerate().map(|(i, id)| Cell::new(data::kind(id), i)).collect();
         let mut g = Game {
             seed, side, day: 1, shift: Shift::Morning, cells, staff: Vec::new(), output: 0, total_output: 0,
-            funds: 20, exposure: 0, strikes: 0, log: Vec::new(), pool, over: None, rng, events: Vec::new(), test: None, chamber_used: false, offers: Vec::new(), seen: vec![false; NEIGHBOURS.len()],
+            funds: 20, exposure: 0, strikes: 0, log: Vec::new(), pool, over: None, rng, events: Vec::new(), test: None, chamber_used: false, escapes: Vec::new(), offers: Vec::new(), seen: vec![false; NEIGHBOURS.len()],
         };
         for _ in 0..4 {
             g.add_staff();
@@ -307,6 +354,13 @@ impl Game {
     /// Plays the current shift with everyone's assignments.
     pub fn run_shift(&mut self) {
         self.end_test();
+        if self.over.is_some() {
+            return;
+        }
+        while !self.escapes.is_empty() {
+            self.got_out(); // nobody dealt with it
+            self.close_escape();
+        }
         if self.over.is_some() {
             return;
         }
@@ -738,7 +792,6 @@ impl Game {
         self.cells[ci].breaches += 1;
         self.events.push((ci, Outcome::Breach));
         self.cells[ci].unrest = self.cells[ci].limit() / 2;
-        self.exposure = (self.exposure + kind.threat.max(1)).min(EXPOSURE_MAX);
         let on_site: Vec<usize> = self.active_staff().filter(|(_, s)| s.tested.or(s.assign.map(|a| a.0)) == Some(ci)).map(|(i, _)| i).collect();
         for si in on_site {
             self.hurt(si, ci, 2, kind.harm);
@@ -748,13 +801,153 @@ impl Game {
             let si = *self.rng.pick(&others);
             self.hurt(si, ci, 1, Harm::Mind);
         }
-        if self.cells.len() > 1 {
-            let mut other = self.rng.below(self.cells.len() as u32) as usize;
-            if other == ci {
-                other = (other + 1) % self.cells.len();
-            }
-            self.cells[other].unrest += 1;
+        if !self.escapes.iter().any(|e| e.cell == ci) {
+            let fury = match kind.threat {
+                0..=2 => 3,
+                3 => 4,
+                _ => 5,
+            };
+            self.escapes.push(Escape {
+                cell: ci, path: way_out(self.cells[ci].room), fury, fury_max: fury, tired: None, last: None,
+                lines: vec![(format!("{} is loose. {}", kind.name, kind.breach), Tone::Bad)], result: None,
+            });
         }
+    }
+
+    // ── Breaches ──
+
+    /// Whether someone can act on the current breach this turn.
+    pub fn can_respond(&self, si: usize) -> Result<(), &'static str> {
+        let e = self.escapes.first().ok_or("Nothing is loose.")?;
+        if self.staff[si].gone.is_some() || self.staff[si].lost_next {
+            return Err("They can't help right now.");
+        }
+        let others = self.active_staff().filter(|(i, s)| *i != si && !s.lost_next).count();
+        if e.tired == Some(si) && others > 0 {
+            return Err("They need a turn to catch their breath. Send someone else.");
+        }
+        Ok(())
+    }
+
+    fn escape_line(&mut self, text: String, tone: Tone) {
+        if let Some(e) = self.escapes.first_mut() {
+            e.lines.push((text, tone));
+        }
+    }
+
+    /// One turn of a breach: someone acts, then it moves.
+    pub fn respond(&mut self, si: usize, what: Response) -> Result<(), &'static str> {
+        self.can_respond(si)?;
+        let e = &self.escapes[0];
+        if e.result.is_some() {
+            return Err("It's over.");
+        }
+        let ci = e.cell;
+        let kind = self.cells[ci].kind;
+        let first = self.staff[si].name.split(' ').next().unwrap_or("").to_string();
+        let mut held = false;
+        match what {
+            Response::Hold => {
+                held = true;
+                self.escape_line(format!("{first} holds the door. It doesn't get through, this time."), Tone::Info);
+                self.hurt(si, ci, 1, kind.harm);
+            }
+            Response::Use(st) => {
+                let i = st.index();
+                if e.last == Some(st) {
+                    return Err("That won't work twice in a row.");
+                }
+                let mut delta = chamber::profile(kind.id).effects[i].0;
+                let nerve = st == Stimulus::Approach && kind.react[Work::Talk.index()] == React::Refuse;
+                let again = kind.special == Special::NoSecondCall && st == Stimulus::Sound;
+                if again && self.staff[si].answered.contains(&kind.id) {
+                    self.escape_line(format!("{first} answers a second time. Then there's only a phone on the floor."), Tone::Bad);
+                    self.lose(si, "answered twice");
+                } else {
+                    if again {
+                        self.staff[si].answered.push(kind.id);
+                    }
+                    if nerve {
+                        delta = match self.refuse(si, ci) {
+                            Some(true) => -2,
+                            Some(false) => 2,
+                            None => 1,
+                        };
+                    }
+                    let (text, tone) = match delta {
+                        d if d <= -2 => (format!("{first} tries {}. It slows down, almost calm.", st.name().to_lowercase()), Tone::Good),
+                        -1 => (format!("{first} tries {}. It hesitates.", st.name().to_lowercase()), Tone::Good),
+                        0 => (format!("{first} tries {}. It doesn't even notice.", st.name().to_lowercase()), Tone::Info),
+                        _ => (format!("{first} tries {}. That was the wrong idea.", st.name().to_lowercase()), Tone::Bad),
+                    };
+                    self.escape_line(text, tone);
+                    if delta > 0 && self.staff[si].gone.is_none() {
+                        self.hurt(si, ci, 1, kind.harm);
+                    }
+                }
+                self.cells[ci].stimuli[i] = true;
+                let e = &mut self.escapes[0];
+                e.last = Some(st);
+                e.fury = e.fury.saturating_add_signed(delta).min(e.fury_max);
+            }
+        }
+        let e = &mut self.escapes[0];
+        e.tired = Some(si);
+        if e.fury == 0 {
+            e.result = Some(true);
+            self.cells[ci].unrest = 1;
+            self.escape_line(format!("{} goes back to its room, and the door is shut.", kind.name), Tone::Good);
+            self.say(format!("{} is contained again.", kind.name), Tone::Good);
+        } else if !held {
+            e.path.remove(0);
+            match e.path.first() {
+                None => self.got_out(),
+                Some((0, 1)) => {
+                    self.escape_line("It's in the break room.".to_string(), Tone::Bad);
+                    let resting: Vec<usize> = self.active_staff().filter(|(_, s)| s.assign.is_none()).map(|(i, _)| i).collect();
+                    if !resting.is_empty() {
+                        let v = *self.rng.pick(&resting);
+                        let n = self.staff[v].name.split(' ').next().unwrap_or("").to_string();
+                        self.escape_line(format!("{n} was resting there."), Tone::Bad);
+                        self.hurt(v, ci, 1, Harm::Mind);
+                    }
+                }
+                Some((0, _)) => self.escape_line("It's in control. One more room and it's outside.".to_string(), Tone::Bad),
+                Some(_) => {}
+            }
+        }
+        if self.active_staff().next().is_none() && self.escapes[0].result.is_none() {
+            self.got_out();
+        }
+        Ok(())
+    }
+
+    /// The current breach reaches the outside.
+    fn got_out(&mut self) {
+        let Some(e) = self.escapes.first_mut() else { return };
+        if e.result.is_some() {
+            return;
+        }
+        e.result = Some(false);
+        let ci = e.cell;
+        let kind = self.cells[ci].kind;
+        let cost = kind.threat.max(1);
+        self.exposure = (self.exposure + cost).min(EXPOSURE_MAX);
+        self.escape_line(format!("It's outside. People see it before it's brought back. Exposure +{cost}."), Tone::Bad);
+        self.say(format!("{} got out. It took all night to bring it back. Exposure +{cost}.", kind.name), Tone::Bad);
+        for c in 0..self.cells.len() {
+            if c != ci && adjacent(self.cells[c].room, self.cells[ci].room) {
+                self.cells[c].unrest += 1;
+            }
+        }
+    }
+
+    /// Puts a finished breach away. Another may be waiting.
+    pub fn close_escape(&mut self) {
+        if self.escapes.first().is_some_and(|e| e.result.is_some()) {
+            self.escapes.remove(0);
+        }
+        self.check_over();
     }
 
     fn end_day(&mut self) {
@@ -1045,7 +1238,12 @@ mod tests {
         g.run_shift();
         assert_eq!(g.cells[0].breaches, 1);
         assert_eq!(g.cells[0].unrest, 2);
-        assert!(g.exposure >= 1);
+        assert_eq!(g.exposure, 0); // not yet: it still has to get out
+        assert_eq!(g.escapes.len(), 1);
+        g.assign(0, None).unwrap();
+        g.run_shift(); // nobody deals with it
+        assert_eq!(g.exposure, 1);
+        assert!(g.escapes.is_empty());
     }
 
     #[test]
@@ -1167,7 +1365,52 @@ mod tests {
         assert_eq!(g.cells[0].breaches, 1);
         assert!(g.test.as_ref().unwrap().done);
         assert!(g.staff[0].mind < mind);
-        assert!(g.exposure >= 3);
+        assert_eq!(g.escapes.len(), 1);
+    }
+
+    /// A breach of one anomaly, with two sturdy people to deal with it.
+    fn loose(id: &'static str) -> Game {
+        let mut g = game_with(&[id], Side::Bureau);
+        for s in &mut g.staff {
+            s.trait_ = Trait::Steady;
+            s.mind = 5;
+            s.mind_max = 5;
+            s.body = 5;
+            s.body_max = 5;
+        }
+        g.breach(0);
+        g
+    }
+
+    #[test]
+    fn a_breach_can_be_calmed_with_what_tests_taught() {
+        let mut g = loose("3947"); // fury 4
+        assert_eq!(g.escapes[0].path, vec![(1, 0), (1, 1), (1, 2), (0, 1), (0, 0)]);
+        g.respond(0, Response::Use(Stimulus::Object)).unwrap(); // -2
+        assert!(g.respond(0, Response::Use(Stimulus::Silence)).is_err()); // out of breath
+        assert!(g.respond(1, Response::Use(Stimulus::Object)).is_err()); // not twice in a row
+        g.respond(1, Response::Use(Stimulus::Silence)).unwrap(); // -1
+        g.respond(0, Response::Use(Stimulus::Object)).unwrap();
+        assert_eq!(g.escapes[0].result, Some(true));
+        g.close_escape();
+        assert!(g.escapes.is_empty());
+        assert_eq!((g.exposure, g.cells[0].unrest), (0, 1));
+    }
+
+    #[test]
+    fn holding_the_door_buys_a_turn_and_the_exit_costs_exposure() {
+        let mut g = loose("3947");
+        let (at, mind) = (g.escapes[0].path.clone(), g.staff[0].mind);
+        g.respond(0, Response::Hold).unwrap();
+        assert_eq!(g.escapes[0].path, at);
+        assert_eq!(g.staff[0].mind, mind - 1);
+        for t in 0..5 {
+            // food and coming close do nothing to him
+            let st = if t % 2 == 0 { Stimulus::Food } else { Stimulus::Approach };
+            g.respond(1 - t % 2, Response::Use(st)).unwrap();
+        }
+        assert_eq!(g.escapes[0].result, Some(false));
+        assert_eq!(g.exposure, 3);
     }
 
     #[test]

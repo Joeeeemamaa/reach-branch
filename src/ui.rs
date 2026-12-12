@@ -8,7 +8,7 @@ use crate::arrivals::{self, NEIGHBOURS};
 use crate::chamber::{self, STIMULI};
 use crate::data::{self, React, Work, WORKS};
 use crate::frame::{meter, wrap, Color, Frame, H, W};
-use crate::game::{self, Ending, Game, Mood, Outcome, Shift, Side, Tone, DAYS, EXPOSURE_MAX, STAT_MAX, STRIKES_MAX};
+use crate::game::{self, Ending, Game, Mood, Outcome, Response, Shift, Side, Tone, DAYS, EXPOSURE_MAX, STAT_MAX, STRIKES_MAX};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -35,6 +35,8 @@ enum Screen {
     /// The test chamber (the session itself is in game.test).
     Test { sel: usize },
     Dossier { cell: usize },
+    /// Something is loose: who acts (roster position) and what they do (STIMULI, then Hold).
+    Breach { who: usize, act: usize },
     /// Choose one of the sealed files, then a room for it (with the map cursor).
     Offers { sel: usize },
     Place { offer: usize },
@@ -100,6 +102,8 @@ pub struct App {
     seed: u64,
     note: Option<(String, Tone)>,
     anim: Option<Anim>,
+    /// Where to go once the current breaches are dealt with.
+    next: Screen,
     /// Frames left of the anomaly reacting in the chamber.
     pulse: u32,
     pub quit: bool,
@@ -112,7 +116,7 @@ const SIDES: [(Side, &str, &str); 2] = [
 
 impl App {
     pub fn new(seed: u64) -> Self {
-        App { game: None, screen: Screen::Title { sel: 0 }, cur: (1, 0), seed, note: None, anim: None, pulse: 0, quit: false }
+        App { game: None, screen: Screen::Title { sel: 0 }, cur: (1, 0), seed, note: None, anim: None, next: Screen::Main, pulse: 0, quit: false }
     }
 
     fn g(&mut self) -> &mut Game {
@@ -151,7 +155,78 @@ impl App {
 
     fn finish_anim(&mut self) {
         if let Some(a) = self.anim.take() {
-            self.screen = a.after;
+            self.go(a.after);
+        }
+    }
+
+    /// Goes to a screen, unless a breach has to be dealt with first.
+    fn go(&mut self, next: Screen) {
+        let g = self.game.as_ref();
+        if g.is_some_and(|g| g.over.is_some()) {
+            self.screen = Screen::Over;
+        } else if g.is_some_and(|g| !g.escapes.is_empty()) {
+            self.next = next;
+            let who = self.first_ready();
+            self.screen = Screen::Breach { who, act: 0 };
+        } else {
+            self.screen = next;
+        }
+    }
+
+    /// The first person on the roster who can act on the breach.
+    fn first_ready(&self) -> usize {
+        let g = self.game.as_ref().unwrap();
+        self.roster().iter().position(|si| g.can_respond(*si).is_ok()).unwrap_or(0)
+    }
+
+    fn key_breach(&mut self, k: Key, who: usize, act: usize) {
+        let done = self.g().escapes.first().is_none_or(|e| e.result.is_some());
+        if done {
+            if matches!(k, Key::Enter | Key::Char(' ') | Key::Esc) {
+                self.pulse = 0;
+                self.g().close_escape();
+                let next = std::mem::replace(&mut self.next, Screen::Main);
+                self.go(next);
+            }
+            return;
+        }
+        let people = self.roster().len().max(1);
+        let acts = STIMULI.len() + 1;
+        let chosen = match k {
+            Key::Left => {
+                self.screen = Screen::Breach { who: (who + people - 1) % people, act };
+                None
+            }
+            Key::Right | Key::Tab => {
+                self.screen = Screen::Breach { who: (who + 1) % people, act };
+                None
+            }
+            Key::Up => {
+                self.screen = Screen::Breach { who, act: (act + acts - 1) % acts };
+                None
+            }
+            Key::Down => {
+                self.screen = Screen::Breach { who, act: (act + 1) % acts };
+                None
+            }
+            Key::Enter | Key::Char(' ') => Some(act),
+            Key::Char('h') => Some(STIMULI.len()),
+            Key::Char(c) => STIMULI.iter().position(|s| s.key() == c),
+            _ => None,
+        };
+        let Some(a) = chosen else { return };
+        let Some(&si) = self.roster().get(who) else { return };
+        let what = if a < STIMULI.len() { Response::Use(STIMULI[a]) } else { Response::Hold };
+        match self.g().respond(si, what) {
+            Ok(()) => {
+                self.pulse = 6;
+                let who = if self.g().escapes[0].result.is_some() { 0 } else { self.first_ready() };
+                self.screen = Screen::Breach { who, act: a };
+            }
+            Err(e) => {
+                self.screen = Screen::Breach { who, act: a };
+                self.note = Some((e.to_string(), Tone::Bad));
+            }
         }
     }
 
@@ -221,6 +296,7 @@ impl App {
                 }
             }
             Screen::Test { sel } => self.key_test(k, sel),
+            Screen::Breach { who, act } => self.key_breach(k, who, act),
             Screen::PickCell { staff, sel } => {
                 let n = self.g().cells.len() + 1; // last entry = rest
                 match k {
@@ -382,7 +458,7 @@ impl App {
     fn leave_test(&mut self) {
         self.pulse = 0;
         self.g().end_test();
-        self.screen = if self.g().over.is_some() { Screen::Over } else { Screen::Main };
+        self.go(Screen::Main);
     }
 
     fn move_cursor(&mut self, k: Key) {
@@ -448,9 +524,7 @@ impl App {
         let day = before.day;
         self.g().run_shift();
         let g = self.game.as_ref().unwrap();
-        let after = if g.over.is_some() {
-            Screen::Over
-        } else if g.day != day {
+        let after = if g.day != day {
             if g.offers.is_empty() { Screen::Shop { sel: 0 } } else { Screen::Offers { sel: 0 } }
         } else {
             Screen::Main
@@ -477,14 +551,15 @@ impl App {
             s => {
                 let g = self.game.as_ref().unwrap();
                 self.draw_header(&mut f, g);
-                draw_facility(&mut f, g, self.works(), Some(self.cur), true, None, 0);
-                if let Screen::Place { offer } = s {
-                    self.draw_place(&mut f, *offer);
-                } else {
-                    self.draw_log_tail(&mut f, g);
+                let cursor = if matches!(s, Screen::Breach { .. }) { None } else { Some(self.cur) };
+                draw_facility(&mut f, g, self.works(), cursor, true, None, 0);
+                match s {
+                    Screen::Place { offer } => self.draw_place(&mut f, *offer),
+                    Screen::Breach { who, act } => self.draw_breach(&mut f, *who, *act),
+                    _ => self.draw_log_tail(&mut f, g),
                 }
                 match s {
-                    Screen::Place { .. } => {}
+                    Screen::Place { .. } | Screen::Breach { .. } => {}
                     Screen::PickStaff { cell, sel } => self.draw_pick_staff(&mut f, *cell, *sel),
                     Screen::PickTester { cell, sel } => self.draw_pick_tester(&mut f, *cell, *sel),
                     Screen::PickCell { staff, sel } => self.draw_pick_cell(&mut f, *staff, *sel),
@@ -801,6 +876,89 @@ impl App {
             f.put(11, 7 + works.len(), "☾ Worse at night: harmless work turns dangerous on the night shift.", Color::Violet);
         }
         f.put_w(0, H - 1, W, " ↑↓ or letter to choose · Enter confirm · Esc back", Color::Dim);
+    }
+
+    /// The loose anomaly on the map, and what to do about it underneath.
+    fn draw_breach(&self, f: &mut Frame, who: usize, act: usize) {
+        let g = self.game.as_ref().unwrap();
+        let Some(e) = g.escapes.first() else { return };
+        let c = &g.cells[e.cell];
+        let k = c.kind;
+        if let Some(&(floor, col)) = e.path.first() {
+            // the rest of its way out, then the room it's in
+            for &(fl, co) in e.path.iter().skip(1) {
+                let x = if fl == 0 && co == 1 { COLS * ROOM_W - 3 } else { co * ROOM_W + ROOM_W - 3 };
+                f.put(x, floor_y(fl) + 2, if fl == 0 { "«" } else if co < COLS - 1 { "»" } else { "↑" }, Color::Red);
+            }
+            room_border(f, col, floor, if self.pulse % 2 == 0 { Color::Red } else { Color::Bright });
+            let (x, w) = if floor == 0 && col == 1 { (ROOM_W * 2, 12) } else { (col * ROOM_W + 7, 12) };
+            f.put_w(x, floor_y(floor) + 2, w, &format!(" {0} LOOSE {0} ", data::icon(k.id)), Color::Red);
+        }
+        let y = BOTTOM + 1;
+        let x = f.put(1, y, &format!("BREACH · {}  ", k.name), Color::Red);
+        let x = f.put(x, y, "fury ", Color::Dim);
+        let x = f.put(x, y, &meter(e.fury, e.fury_max, e.fury_max), Color::Red);
+        if e.result.is_none() {
+            let left = e.path.len();
+            f.put(x + 2, y, &format!("{left} room{} from outside", if left == 1 { "" } else { "s" }), if left <= 2 { Color::Red } else { Color::Gold });
+            let roster = self.roster();
+            if let Some(&si) = roster.get(who.min(roster.len().saturating_sub(1))) {
+                let s = &g.staff[si];
+                let ready = g.can_respond(si).is_ok();
+                let x = f.put(1, y + 1, "◂ ", Color::Gold);
+                let x = f.put(x, y + 1, &s.name, if ready { Color::Bright } else { Color::Dim });
+                let x = f.put(x, y + 1, " ▸ ", Color::Gold);
+                let x = f.put(x, y + 1, s.trait_.name(), Color::Dim);
+                let x = f.put(x + 1, y + 1, "B", Color::Dim);
+                let x = f.put(x, y + 1, &meter(s.body, STAT_MAX, STAT_MAX), if s.body <= 1 { Color::Red } else { Color::Text });
+                let x = f.put(x + 1, y + 1, "M", Color::Dim);
+                let x = f.put(x, y + 1, &meter(s.mind, STAT_MAX, STAT_MAX), if s.mind <= 1 { Color::Red } else { Color::Text });
+                if !ready {
+                    f.put(x + 2, y + 1, "out of breath this turn", Color::Dim);
+                }
+            }
+            let mut x = 1;
+            for (i, st) in STIMULI.iter().enumerate() {
+                let (word, col) = stimulus_word(c, i);
+                let mark = match word {
+                    "?" => "?",
+                    "calms it a lot" => "▼▼",
+                    "calms it" => "▼",
+                    "nothing" => "·",
+                    "a test of nerve" => "!",
+                    "angers it" => "▲",
+                    _ => "▲▲",
+                };
+                let label = format!("[{}]{}", st.key(), st.name());
+                let start = x;
+                x = f.put(x, y + 2, &label, if e.last == Some(*st) { Color::Dim } else if act == i { Color::Bright } else { Color::Text });
+                x = f.put(x, y + 2, mark, col);
+                if act == i {
+                    f.highlight(start, y + 2, x - start);
+                }
+                x += 1;
+            }
+            let start = x;
+            x = f.put(x, y + 2, "[h]Hold", if act == STIMULI.len() { Color::Bright } else { Color::Text });
+            if act == STIMULI.len() {
+                f.highlight(start, y + 2, x - start);
+            }
+        }
+        let mut lines: Vec<(String, Tone)> = Vec::new();
+        for (t, tone) in &e.lines {
+            lines.extend(wrap(t, W - 3).into_iter().map(|l| (l, *tone)));
+        }
+        let rows = if e.result.is_some() { 4 } else { 2 };
+        let start = lines.len().saturating_sub(rows);
+        for (i, (l, tone)) in lines[start..].iter().enumerate() {
+            f.put(1, H - 1 - rows + i, l, tone_color(*tone));
+        }
+        let hint = match e.result {
+            Some(true) => " Contained. Enter: carry on",
+            Some(false) => " It got out. Enter: carry on",
+            None => " ←→ who · ↑↓ what · Enter do it · ▼ calms · ▲ angers · Hold: stops it, hurts them",
+        };
+        f.put_w(0, H - 1, W, hint, if e.result.is_some() { Color::Gold } else { Color::Dim });
     }
 
     fn draw_offers(&self, f: &mut Frame, sel: usize) {
@@ -1394,7 +1552,13 @@ mod tests {
                 }
             }
             press(&mut app, &[Key::Esc]);
-            if app.game.as_ref().is_some_and(|g| g.over.is_none()) {
+            for _ in 0..40 {
+                if matches!(app.screen, Screen::Breach { .. }) {
+                    press(&mut app, &[Key::Enter, Key::Down]);
+                    settle(&mut app);
+                }
+            }
+            if app.screen == Screen::Main {
                 app.g().cells[0].found = [true; 4];
                 app.g().cells[0].rule_known = true;
                 press(&mut app, &[Key::Char('d')]);
@@ -1455,7 +1619,15 @@ mod tests {
             app.key(k);
             let _ = app.render();
         }
+        let mut breaches = 0;
+        app.g().cells[0].unrest = 9; // the first shift ends in a breach
         for _ in 0..80 {
+            while matches!(app.screen, Screen::Breach { .. }) {
+                assert!(app.render().text().contains("BREACH"));
+                press(&mut app, &[Key::Enter, Key::Down]);
+                settle(&mut app);
+                breaches += 1;
+            }
             if matches!(app.screen, Screen::Offers { .. }) {
                 assert!(app.render().text().contains("Escort's note"));
                 press(&mut app, &[Key::Down, Key::Enter]);
@@ -1471,6 +1643,7 @@ mod tests {
                 break;
             }
         }
+        assert!(breaches > 0);
         assert!(app.render().text().contains("Score"));
     }
 
