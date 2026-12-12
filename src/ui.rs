@@ -4,9 +4,10 @@
 //! containment floors below, and an elevator shaft on the right. Shifts are animated: staff walk
 //! from the break room down the shaft to their rooms, then each room flashes with what happened.
 
+use crate::chamber::{self, STIMULI};
 use crate::data::{self, React, Work, WORKS};
 use crate::frame::{meter, wrap, Color, Frame, H, W};
-use crate::game::{self, Ending, Game, Outcome, Shift, Side, Tone, DAYS, EXPOSURE_MAX, STAT_MAX, STRIKES_MAX};
+use crate::game::{self, Ending, Game, Mood, Outcome, Shift, Side, Tone, DAYS, EXPOSURE_MAX, STAT_MAX, STRIKES_MAX};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -28,6 +29,10 @@ enum Screen {
     PickStaff { cell: Option<usize>, sel: usize },
     PickCell { staff: usize, sel: usize },
     PickWork { staff: usize, cell: usize, sel: usize },
+    /// Choose who goes into the test chamber with a room's anomaly.
+    PickTester { cell: usize, sel: usize },
+    /// The test chamber (the session itself is in game.test).
+    Test { sel: usize },
     Dossier { cell: usize },
     Shop { sel: usize },
     Reinforce { sel: usize },
@@ -91,6 +96,8 @@ pub struct App {
     seed: u64,
     note: Option<(String, Tone)>,
     anim: Option<Anim>,
+    /// Frames left of the anomaly reacting in the chamber.
+    pulse: u32,
     pub quit: bool,
 }
 
@@ -101,7 +108,7 @@ const SIDES: [(Side, &str, &str); 2] = [
 
 impl App {
     pub fn new(seed: u64) -> Self {
-        App { game: None, screen: Screen::Title { sel: 0 }, cur: (1, 0), seed, note: None, anim: None, quit: false }
+        App { game: None, screen: Screen::Title { sel: 0 }, cur: (1, 0), seed, note: None, anim: None, pulse: 0, quit: false }
     }
 
     fn g(&mut self) -> &mut Game {
@@ -125,18 +132,19 @@ impl App {
     }
 
     pub fn animating(&self) -> bool {
-        self.anim.is_some()
+        self.anim.is_some() || self.pulse > 0
     }
 
     /// Advances the shift animation one frame (about 70 ms). Returns whether it's still running.
     pub fn tick(&mut self) -> bool {
+        self.pulse = self.pulse.saturating_sub(1);
         if let Some(a) = &mut self.anim {
             a.tick += 1;
             if a.tick >= WALK_TICKS + EFFECT_TICKS {
                 self.finish_anim();
             }
         }
-        self.anim.is_some()
+        self.animating()
     }
 
     fn finish_anim(&mut self) {
@@ -192,6 +200,25 @@ impl App {
                     _ => {}
                 }
             }
+            Screen::PickTester { cell, sel } => {
+                let roster = self.roster();
+                let n = roster.len().max(1);
+                match k {
+                    Key::Up => self.screen = Screen::PickTester { cell, sel: (sel + n - 1) % n },
+                    Key::Down => self.screen = Screen::PickTester { cell, sel: (sel + 1) % n },
+                    Key::Enter | Key::Right | Key::Char(' ') => {
+                        if let Some(&si) = roster.get(sel) {
+                            match self.g().begin_test(si, cell) {
+                                Ok(()) => self.screen = Screen::Test { sel: 0 },
+                                Err(e) => self.note = Some((e.to_string(), Tone::Bad)),
+                            }
+                        }
+                    }
+                    Key::Esc | Key::Left | Key::Tab => self.screen = Screen::Main,
+                    _ => {}
+                }
+            }
+            Screen::Test { sel } => self.key_test(k, sel),
             Screen::PickCell { staff, sel } => {
                 let n = self.g().cells.len() + 1; // last entry = rest
                 match k {
@@ -293,6 +320,44 @@ impl App {
         }
     }
 
+    fn key_test(&mut self, k: Key, sel: usize) {
+        let n = STIMULI.len();
+        if self.g().test.as_ref().is_none_or(|t| t.done) {
+            if matches!(k, Key::Enter | Key::Esc | Key::Char(' ')) {
+                self.leave_test();
+            }
+            return;
+        }
+        let chosen = match k {
+            Key::Up => {
+                self.screen = Screen::Test { sel: (sel + n - 1) % n };
+                None
+            }
+            Key::Down => {
+                self.screen = Screen::Test { sel: (sel + 1) % n };
+                None
+            }
+            Key::Enter | Key::Char(' ') => Some(sel),
+            Key::Esc => {
+                self.leave_test();
+                None
+            }
+            Key::Char(c) => STIMULI.iter().position(|s| s.key() == c),
+            _ => None,
+        };
+        if let Some(i) = chosen {
+            self.screen = Screen::Test { sel: i };
+            self.g().stimulate(STIMULI[i]);
+            self.pulse = 8;
+        }
+    }
+
+    fn leave_test(&mut self) {
+        self.pulse = 0;
+        self.g().end_test();
+        self.screen = if self.g().over.is_some() { Screen::Over } else { Screen::Main };
+    }
+
     fn key_main(&mut self, k: Key) {
         let (floor, col) = self.cur;
         match k {
@@ -332,6 +397,13 @@ impl App {
                     self.screen = Screen::Dossier { cell: c };
                 }
             }
+            Key::Char('t') => match self.cursor_cell() {
+                Some(_) if self.g().chamber_used => {
+                    self.note = Some(("One test a shift. Run the shift first (Space).".to_string(), Tone::Info));
+                }
+                Some(c) => self.screen = Screen::PickTester { cell: c, sel: 0 },
+                None => self.note = Some(("Pick a room with an anomaly in it to run a test.".to_string(), Tone::Info)),
+            },
             Key::Char('l') => self.screen = Screen::Log { scroll: 0 },
             Key::Char('?') | Key::Char('h') => self.screen = Screen::Help,
             Key::Char(' ') | Key::Char('n') => self.run_shift(),
@@ -347,7 +419,7 @@ impl App {
         let mut per_room = [0usize; SLOTS];
         for (k, (_, s)) in before.active_staff().enumerate() {
             let Some((ci, _)) = s.assign else { continue };
-            if s.lost_next || ci >= SLOTS {
+            if s.lost_next || s.tested.is_some() || ci >= SLOTS {
                 continue;
             }
             let from = break_spot(k);
@@ -382,6 +454,7 @@ impl App {
             Screen::Help => self.draw_help(&mut f),
             Screen::Log { scroll } => self.draw_log(&mut f, *scroll),
             Screen::Dossier { cell } => self.draw_dossier(&mut f, *cell),
+            Screen::Test { sel } => self.draw_test(&mut f, *sel),
             s => {
                 let g = self.game.as_ref().unwrap();
                 self.draw_header(&mut f, g);
@@ -389,6 +462,7 @@ impl App {
                 self.draw_log_tail(&mut f, g);
                 match s {
                     Screen::PickStaff { cell, sel } => self.draw_pick_staff(&mut f, *cell, *sel),
+                    Screen::PickTester { cell, sel } => self.draw_pick_tester(&mut f, *cell, *sel),
                     Screen::PickCell { staff, sel } => self.draw_pick_cell(&mut f, *staff, *sel),
                     Screen::PickWork { staff, cell, sel } => self.draw_pick_work(&mut f, *staff, *cell, *sel),
                     Screen::Shop { sel } => self.draw_shop(&mut f, *sel),
@@ -406,10 +480,10 @@ impl App {
     fn draw_hint(&self, f: &mut Frame) {
         let room = match (self.cur.0, self.cursor_cell()) {
             (0, _) => " Enter roster",
-            (_, Some(_)) => " Enter assign · d file",
+            (_, Some(_)) => " Enter assign · t test · d file",
             _ => " sealed",
         };
-        f.put_w(0, H - 1, W, &format!("{room} · ←↑↓→ rooms · Tab staff · Space shift · l log · ? help"), Color::Dim);
+        f.put_w(0, H - 1, W, &format!("{room} · Tab staff · Space shift · l log · ? help"), Color::Dim);
     }
 
     fn draw_anim(&self, f: &mut Frame, a: &Anim) {
@@ -507,7 +581,9 @@ impl App {
         cx = f.put(cx, y, &meter(s.body, STAT_MAX, STAT_MAX), bc);
         cx = f.put(cx, y, " M", Color::Dim);
         cx = f.put(cx, y, &meter(s.mind, STAT_MAX, STAT_MAX), mc);
-        let (job, col) = if s.lost_next {
+        let (job, col) = if s.tested.is_some() {
+            ("tested".to_string(), Color::Violet)
+        } else if s.lost_next {
             ("lost hours".to_string(), Color::Red)
         } else {
             match s.assign {
@@ -537,6 +613,126 @@ impl App {
         }
         let hint = if cell.is_some() { " ↑↓ choose · Enter pick work · r rest · Esc back" } else { " ↑↓ choose · Enter assign · r rest · Esc back" };
         f.put_w(0, H - 1, W, hint, Color::Dim);
+    }
+
+    fn draw_pick_tester(&self, f: &mut Frame, cell: usize, sel: usize) {
+        let g = self.game.as_ref().unwrap();
+        let roster = self.roster();
+        let c = &g.cells[cell];
+        f.panel(5, 4, 70, roster.len() + 7, &format!("Test {}: who goes in?", c.kind.name), Color::Violet);
+        for (pos, &si) in roster.iter().enumerate() {
+            self.staff_row(f, g, si, 7, 6 + pos, pos == sel);
+        }
+        let y = 7 + roster.len();
+        f.put(8, y, "It takes their whole shift. Right now it is ", Color::Dim);
+        f.put(52, y, c.mood().name(), mood_color(c.mood()));
+        f.put(8, y + 1, "Some findings only show when it's angry. A full bar is a breach.", Color::Dim);
+        f.put_w(0, H - 1, W, " ↑↓ choose · Enter start the test · Esc back", Color::Dim);
+    }
+
+    /// The chamber: the anomaly behind glass on the left, what to try on the right, the notes below.
+    fn draw_test(&self, f: &mut Frame, sel: usize) {
+        let Some(g) = &self.game else { return };
+        let Some(t) = &g.test else { return };
+        let c = &g.cells[t.cell];
+        let k = c.kind;
+        let p = chamber::profile(k.id);
+        let mood = c.mood();
+        let mcol = mood_color(mood);
+        self.draw_header(f, g);
+
+        // The glass box
+        let rose = self.pulse > 0 && t.last > 0;
+        let fell = self.pulse > 0 && t.last < 0;
+        let glass = if rose && self.pulse % 2 == 0 { Color::Red } else if fell { Color::Green } else { Color::Dim };
+        f.panel(1, 2, 40, 12, &format!("#{} {}", k.id, k.name), glass);
+        let shake = if rose { [0, 1, 2, 1][(self.pulse % 4) as usize] } else { 1 };
+        let top = 4 + (6 - p.art.len()) / 2;
+        for (i, l) in p.art.iter().enumerate() {
+            f.put(4 + shake, top + i, l, if rose { Color::Red } else if fell { Color::Green } else { mcol });
+        }
+        for y in 4..10 {
+            f.put(25, y, "┊", Color::Dim);
+        }
+        let s = &g.staff[t.staff];
+        let first = s.name.split(' ').next().unwrap_or("");
+        if s.gone.is_none() {
+            f.put(28, 6, &format!("☺ {first}"), if s.body <= 1 || s.mind <= 1 { Color::Red } else { Color::Bright });
+            let x = f.put(28, 7, "B", Color::Dim);
+            f.put(x, 7, &meter(s.body, STAT_MAX, STAT_MAX), if s.body <= 1 { Color::Red } else { Color::Text });
+            let x = f.put(28, 8, "M", Color::Dim);
+            f.put(x, 8, &meter(s.mind, STAT_MAX, STAT_MAX), if s.mind <= 1 { Color::Red } else { Color::Text });
+        } else {
+            f.put(28, 6, "(empty)", Color::Dim);
+        }
+        // Mood: each step of unrest in the color of the mood it stands for
+        let mut x = f.put(4, 11, "Mood ", Color::Dim);
+        for step in 1..=c.limit() {
+            let col = if step + 2 >= c.limit() { Color::Red } else if step == 1 && c.limit() > 4 { Color::Green } else { Color::Gold };
+            x = f.put(x, 11, if step <= c.unrest { "▰" } else { "▱" }, if step <= c.unrest { col } else { Color::Dim });
+        }
+        x = f.put(x + 1, 11, mood.name(), mcol);
+        f.put(x + 1, 11, "▰ full = breach", Color::Dim);
+        f.put(4, 12, &format!("{} left to try", t.left), if t.left <= 2 { Color::Gold } else { Color::Dim });
+
+        // Stimuli
+        f.put(44, 2, "TRY", Color::Gold);
+        for (i, st) in STIMULI.iter().enumerate() {
+            let y = 3 + i;
+            let on = i == sel && !t.done;
+            f.put(44, y, if on { "▸" } else { " " }, Color::Gold);
+            f.put(46, y, &format!("[{}] {:<9}", st.key(), st.name()), if on { Color::Bright } else { Color::Text });
+            let (word, col) = stimulus_word(c, i);
+            let worn = p.effects[i].0 < 0 && t.uses[i] as i8 >= -p.effects[i].0;
+            if worn {
+                f.put(60, y, "used to it now", Color::Dim);
+            } else {
+                f.put(60, y, word, col);
+            }
+            if on {
+                f.highlight(44, y, 35);
+            }
+        }
+        // Findings
+        let mut x = f.put(44, 10, "FINDINGS ", Color::Gold);
+        for (n, found) in c.found.iter().enumerate() {
+            let col = if *found { if n < 2 { Color::Green } else { Color::Violet } } else { Color::Dim };
+            x = f.put(x, 10, if *found { "◆ " } else { "◇ " }, col);
+        }
+        let tip = if c.rule_known {
+            ("Its rule is known. Nothing left to prove.", Color::Green)
+        } else if !c.found[2] || !c.found[3] {
+            if mood == Mood::Angry {
+                ("Angry: try something new on it now.", Color::Violet)
+            } else {
+                ("The last two need it angry.", Color::Dim)
+            }
+        } else {
+            ("Try more kinds of stimulus.", Color::Dim)
+        };
+        f.put_w(44, 11, 36, tip.0, tip.1);
+        if k.nocturnal && g.shift == Shift::Night {
+            f.put(44, 12, "☾ Night: what did nothing now angers.", Color::Violet);
+        }
+
+        // Notes
+        f.hline(14, Color::Dim);
+        let mut lines: Vec<(String, Tone)> = Vec::new();
+        for (text, tone) in &t.lines {
+            for l in wrap(text, W - 4) {
+                lines.push((l, *tone));
+            }
+        }
+        if lines.is_empty() {
+            lines.push((format!("{first} closes the door. {}", k.blurb.split(". ").next().unwrap_or("").trim_end_matches('.')) + ".", Tone::Info));
+        }
+        let rows = H - 1 - 15;
+        let start = lines.len().saturating_sub(rows);
+        for (i, (l, tone)) in lines[start..].iter().enumerate() {
+            f.put(2, 15 + i, l, tone_color(*tone));
+        }
+        let hint = if t.done { " The test is over. Enter: back to the branch" } else { " ↑↓ or letter to choose · Enter try it · Esc stop here" };
+        f.put_w(0, H - 1, W, hint, if t.done { Color::Gold } else { Color::Dim });
     }
 
     fn draw_pick_cell(&self, f: &mut Frame, staff: usize, sel: usize) {
@@ -624,39 +820,49 @@ impl App {
         f.hline(2, Color::Dim);
         let c = &g.cells[cell];
         let k = c.kind;
-        f.put(2, 4, &format!("FILE #{}   {}", k.id, data::icon(k.id)), Color::Dim);
-        f.put(2, 5, k.name, Color::Bright);
-        let src = if k.record { "From the B.A.C. compendium" } else { "Written for this game" };
-        f.put(2, 6, &format!("Threat {} · containment {} {} · {}{}", k.threat, game::contain_name(k.contain), k.contain.symbol(), src, if k.nocturnal { " · ☾ nocturnal" } else { "" }), Color::Dim);
-        let mut y = 8;
-        for line in wrap(k.blurb, 74) {
-            f.put(2, y, &line, Color::Text);
-            y += 1;
-        }
-        y += 1;
-        f.put(2, y, "Known reactions", Color::Gold);
-        y += 1;
-        for w in self.works() {
-            let i = w.index();
-            let (word, col) = if c.known[i] { (game::react_word(k.react[i]), react_color(k.react[i])) } else { ("unknown", Color::Dim) };
-            f.put(4, y, &format!("{:<8}", w.name()), Color::Text);
-            f.put(14, y, word, col);
-            y += 1;
-        }
-        y += 1;
-        f.put(2, y, &format!("Research {}/{}", c.research, game::RESEARCH_STEPS[2]), Color::Gold);
-        y += 1;
-        if c.rule_known {
-            for line in wrap(&format!("Rule: {}", k.rule), 74) {
-                f.put(4, y, &line, Color::Bright);
-                y += 1;
-            }
-        } else {
-            f.put(4, y, "Rule: not understood yet. Observe it, carefully.", Color::Dim);
-            y += 1;
+        let x = f.put(2, 3, &format!("{} #{}  ", data::icon(k.id), k.id), Color::Dim);
+        let x = f.put(x, 3, k.name, Color::Bright);
+        f.put(x + 2, 3, c.mood().name(), mood_color(c.mood()));
+        let src = if k.record { "B.A.C. compendium" } else { "written for this game" };
+        let mut info = format!("Threat {} · containment {} {} · {src}", k.threat, game::contain_name(k.contain), k.contain.symbol());
+        if k.nocturnal {
+            info.push_str(" · ☾");
         }
         if c.breaches > 0 {
-            f.put(4, y, &format!("Breaches so far: {}", c.breaches), Color::Red);
+            info.push_str(&format!(" · breaches: {}", c.breaches));
+        }
+        f.put(2, 4, &info, Color::Dim);
+        for (i, line) in wrap(k.blurb, 76).iter().take(2).enumerate() {
+            f.put(2, 6 + i, line, Color::Text);
+        }
+        f.put(2, 9, &format!("WORK (research {}/{})", c.research.min(game::RESEARCH_STEPS[2]), game::RESEARCH_STEPS[2]), Color::Gold);
+        for (row, w) in self.works().iter().enumerate() {
+            let i = w.index();
+            let (word, col) = if c.known[i] { (game::react_word(k.react[i]), react_color(k.react[i])) } else { ("unknown", Color::Dim) };
+            f.put(4, 10 + row, w.name(), Color::Text);
+            f.put(14, 10 + row, word, col);
+        }
+        f.put(42, 9, "TESTS", Color::Gold);
+        for (i, st) in STIMULI.iter().enumerate() {
+            let (word, col) = stimulus_word(c, i);
+            f.put(44, 10 + i, st.name(), Color::Text);
+            f.put(54, 10 + i, word, col);
+        }
+        f.put(2, 17, &format!("FINDINGS {}/{}", c.findings(), game::FINDINGS), Color::Gold);
+        for n in 0..game::FINDINGS {
+            let (mark, text, col) = if c.found[n] {
+                ("◆", game::finding_text(k.id, n).replace("{w}", "the listener"), if n < 2 { Color::Text } else { Color::Violet })
+            } else if n < 2 {
+                ("◇", "Try more kinds of stimulus on it.".to_string(), Color::Dim)
+            } else {
+                ("◇", "Only shows when it's angry.".to_string(), Color::Dim)
+            };
+            f.put(4, 18 + n, &format!("{mark} {text}"), col);
+        }
+        if c.rule_known {
+            for (i, line) in wrap(&format!("Rule: {}", k.rule), 76).iter().take(2).enumerate() {
+                f.put(2, 22 + i, line, Color::Bright);
+            }
         }
         f.put_w(0, H - 1, W, " ←→ other files · any other key back", Color::Dim);
     }
@@ -686,23 +892,27 @@ impl App {
             ("", Color::Text),
             ("Move between rooms with the arrows. Enter on a containment room: pick who works", Color::Text),
             ("there and how. Enter on Control or the break room (or Tab): the staff roster.", Color::Text),
-            ("Each anomaly reacts its own way to Observe, Tend, Talk, Seal (and Extract).", Color::Text),
-            ("  ✓ safe: calms it and pays   · harmless   ✗ dangerous: unrest +2, harm   ! nerve", Color::Text),
-            ("You learn a reaction once someone tries it, or research reveals it. Observing", Color::Text),
-            ("teaches the most; at 10 research you learn its containment rule (d: its file).", Color::Text),
+            ("Work: each anomaly takes Observe, Tend, Talk, Seal (and Extract) its own way.", Color::Text),
+            ("  ✓ safe: calms it and pays  · harmless  ✗ dangerous: angers it, harm  ! nerve", Color::Text),
             ("", Color::Text),
-            ("The bar in each room is unrest. A full bar is a BREACH: staff get hurt, Exposure", Color::Text),
-            ("rises, neighbours stir. Rooms nobody handled well drift up overnight.", Color::Text),
-            ("☾ anomalies are worse on the night shift. Staff in the break room recover.", Color::Text),
+            ("TESTS (t on a room, once a shift)", Color::Violet),
+            ("Send one person in to try light, sound, food, an object, coming close, quiet.", Color::Text),
+            ("Some calm it, some anger it. Repeating what calms it stops working. Two of its", Color::Text),
+            ("four findings only show while it's ANGRY, close to a breach. Find all four", Color::Text),
+            ("to learn its rule: no more overnight drift, and its work pays 1 more.", Color::Text),
             ("", Color::Text),
-            ("Body 0: dead. Mind 0: they quit. Losing staff raises Exposure.", Color::Text),
-            ("Meet the day's quota or take a strike. 3 strikes or full Exposure ends the run.", Color::Text),
-            ("Survive ten days to win. New anomalies arrive and unseal more rooms.", Color::Text),
+            ("The bar in each room is its mood. Full is a BREACH: staff hurt, Exposure up.", Color::Text),
+            ("Rooms nobody calmed drift up overnight. ☾ ones are worse on the night shift.", Color::Text),
             ("", Color::Text),
-            ("B.A.C.: safe and harmless work earns Data.  Collector: only Extract earns Energy.", Color::Dim),
+            ("Staff resting in the break room recover. Body 0: dead. Mind 0: they quit.", Color::Text),
+            ("Miss a day's quota: a strike. 3 strikes or full Exposure ends it; last 10 days.", Color::Text),
+            ("", Color::Text),
+            ("B.A.C.: safe work and tests earn Data.  Collector: only Extract earns Energy;", Color::Dim),
+            ("findings are sold for funds.", Color::Dim),
         ];
         for (i, (t, c)) in lines.iter().enumerate() {
-            f.put(1, 2 + i, t, *c);
+            debug_assert!(t.chars().count() < W, "help line too long: {t}");
+            f.put(1, 1 + i, t, *c);
         }
         f.put_w(0, H - 1, W, " any key back", Color::Dim);
     }
@@ -788,7 +998,7 @@ fn draw_facility(f: &mut Frame, g: &Game, works: Vec<Work>, cursor: Option<(usiz
     f.put(ROOM_W + 2, y0 + 1, "BREAK ROOM", Color::Gold);
     let mut k = 0;
     for (_, s) in g.active_staff() {
-        let resting = s.assign.is_none() || s.lost_next;
+        let resting = s.tested.is_none() && (s.assign.is_none() || s.lost_next);
         if show_staff && !resting {
             continue;
         }
@@ -835,23 +1045,30 @@ fn draw_facility(f: &mut Frame, g: &Game, works: Vec<Work>, cursor: Option<(usiz
         }
         // workers
         if show_staff {
-            let workers: Vec<(String, Work, bool)> = g
+            let workers: Vec<(String, &str, bool)> = g
                 .active_staff()
-                .filter_map(|(_, s)| s.assign.filter(|a| a.0 == slot && !s.lost_next).map(|a| (s.name.clone(), a.1, s.body <= 1 || s.mind <= 1)))
+                .filter_map(|(_, s)| {
+                    let job = match (s.tested, s.assign) {
+                        (Some(ci), _) => (ci, "Test"),
+                        (None, Some((ci, w))) if !s.lost_next => (ci, w.short()),
+                        _ => return None,
+                    };
+                    (job.0 == slot).then(|| (s.name.clone(), job.1, s.body <= 1 || s.mind <= 1))
+                })
                 .collect();
             for (i, (n, w, weak)) in workers.iter().take(2).enumerate() {
                 let first: String = n.split(' ').next().unwrap_or("").chars().take(6).collect();
                 let (wx, wy) = worker_spot(slot, i);
                 let cx = f.put(wx, wy, &format!("☺{first}"), if *weak { Color::Red } else { Color::Bright });
-                f.put(cx, wy, &format!("·{}", w.short()), Color::Blue);
+                f.put(cx, wy, &format!("·{w}"), if *w == "Test" { Color::Violet } else { Color::Blue });
             }
             if workers.len() > 2 {
                 f.put(x0 + 22, y0 + 2, &format!("+{}", workers.len() - 2), Color::Blue);
             }
         }
         // unrest and known reactions
-        let near = c.unrest + 1 >= c.limit();
-        let mut x = f.put(x0, y0 + 3, &meter(c.unrest, c.limit(), c.limit()), if near { Color::Red } else { Color::Dim });
+        let mcol = if c.unrest == 0 { Color::Dim } else { mood_color(c.mood()) };
+        let mut x = f.put(x0, y0 + 3, &meter(c.unrest, c.limit(), c.limit()), mcol);
         x += 1;
         for w in &works {
             let i = w.index();
@@ -956,6 +1173,31 @@ fn walk_path(from: (usize, usize), to: (usize, usize)) -> Vec<(usize, usize)> {
     path
 }
 
+fn mood_color(m: Mood) -> Color {
+    match m {
+        Mood::Calm => Color::Green,
+        Mood::Uneasy => Color::Gold,
+        Mood::Angry => Color::Red,
+    }
+}
+
+/// What the branch knows about a stimulus on this anomaly.
+fn stimulus_word(c: &game::Cell, i: usize) -> (&'static str, Color) {
+    if !c.stimuli[i] {
+        return ("?", Color::Dim);
+    }
+    if i == chamber::Stimulus::Approach.index() && c.kind.react[Work::Talk.index()] == React::Refuse {
+        return ("a test of nerve", Color::Gold);
+    }
+    match chamber::profile(c.kind.id).effects[i].0 {
+        d if d <= -2 => ("calms it a lot", Color::Green),
+        -1 => ("calms it", Color::Green),
+        0 => ("nothing", Color::Text),
+        1 => ("angers it", Color::Red),
+        _ => ("angers it a lot", Color::Red),
+    }
+}
+
 fn react_color(r: React) -> Color {
     match r {
         React::Good => Color::Green,
@@ -1019,6 +1261,52 @@ mod tests {
             d.sort();
             d.dedup();
             assert_eq!(d.len(), firsts.len(), "seed {seed}: {firsts:?}");
+        }
+    }
+
+    #[test]
+    fn run_a_test_from_a_room() {
+        let mut app = App::new(11);
+        press(&mut app, &[Key::Enter, Key::Char('t')]);
+        assert!(app.render().text().contains("who goes in?"));
+        press(&mut app, &[Key::Enter]);
+        let text = app.render().text();
+        assert!(text.contains("[l] Light") && text.contains("FINDINGS") && (text.contains("6 left") || text.contains("7 left")));
+        press(&mut app, &[Key::Char('f'), Key::Down, Key::Enter]); // food, then object
+        assert!(app.animating());
+        settle(&mut app);
+        assert_eq!(app.game.as_ref().unwrap().test.as_ref().unwrap().uses, [0, 0, 1, 1, 0, 0]);
+        press(&mut app, &[Key::Esc]);
+        assert_eq!(app.screen, Screen::Main);
+        assert!(app.render().text().contains("·Test"));
+        press(&mut app, &[Key::Char('t')]);
+        assert!(app.render().text().contains("One test a shift"));
+        press(&mut app, &[Key::Char('d')]);
+        assert!(app.render().text().contains("FINDINGS"));
+    }
+
+    #[test]
+    fn every_anomaly_renders_in_the_chamber_and_its_file() {
+        for k in data::KINDS {
+            let mut app = App::new(1);
+            press(&mut app, &[Key::Enter]);
+            app.g().cells[0] = game::Cell::new(data::kind(k.id));
+            app.g().staff[0].mind = 5;
+            press(&mut app, &[Key::Char('t'), Key::Enter]);
+            for st in STIMULI {
+                press(&mut app, &[Key::Char(st.key())]);
+                while app.tick() {
+                    let _ = app.render();
+                }
+            }
+            press(&mut app, &[Key::Esc]);
+            if app.game.as_ref().is_some_and(|g| g.over.is_none()) {
+                app.g().cells[0].found = [true; 4];
+                app.g().cells[0].rule_known = true;
+                press(&mut app, &[Key::Char('d')]);
+                let text = app.render().text();
+                assert!(text.contains("Rule:") && !text.contains("{w}"), "{}", k.name);
+            }
         }
     }
 
