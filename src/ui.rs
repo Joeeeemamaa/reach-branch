@@ -4,6 +4,7 @@
 //! containment floors below, and an elevator shaft on the right. Shifts are animated: staff walk
 //! from the break room down the shaft to their rooms, then each room flashes with what happened.
 
+use crate::arrivals::{self, NEIGHBOURS};
 use crate::chamber::{self, STIMULI};
 use crate::data::{self, React, Work, WORKS};
 use crate::frame::{meter, wrap, Color, Frame, H, W};
@@ -34,6 +35,9 @@ enum Screen {
     /// The test chamber (the session itself is in game.test).
     Test { sel: usize },
     Dossier { cell: usize },
+    /// Choose one of the sealed files, then a room for it (with the map cursor).
+    Offers { sel: usize },
+    Place { offer: usize },
     Shop { sel: usize },
     Reinforce { sel: usize },
     Log { scroll: usize },
@@ -126,9 +130,7 @@ impl App {
 
     /// The cell under the cursor, if it's an occupied containment room.
     fn cursor_cell(&self) -> Option<usize> {
-        let slot = slot_at(self.cur.0, self.cur.1)?;
-        let n = self.game.as_ref()?.cells.len();
-        (slot < n).then_some(slot)
+        self.game.as_ref()?.cell_in(slot_at(self.cur.0, self.cur.1)?)
     }
 
     pub fn animating(&self) -> bool {
@@ -272,6 +274,31 @@ impl App {
                     _ => self.screen = Screen::Main,
                 }
             }
+            Screen::Offers { sel } => {
+                let n = self.g().offers.len().max(1);
+                match k {
+                    Key::Up | Key::Left => self.screen = Screen::Offers { sel: (sel + n - 1) % n },
+                    Key::Down | Key::Right => self.screen = Screen::Offers { sel: (sel + 1) % n },
+                    Key::Enter | Key::Char(' ') => {
+                        let room = self.g().free_rooms()[0];
+                        self.cur = slot_pos(room);
+                        self.screen = Screen::Place { offer: sel };
+                    }
+                    _ => {}
+                }
+            }
+            Screen::Place { offer } => match k {
+                Key::Up | Key::Down | Key::Left | Key::Right => self.move_cursor(k),
+                Key::Enter | Key::Char(' ') => match slot_at(self.cur.0, self.cur.1) {
+                    Some(room) => match self.g().accept(offer, room) {
+                        Ok(()) => self.screen = Screen::Shop { sel: 0 },
+                        Err(e) => self.note = Some((e.to_string(), Tone::Bad)),
+                    },
+                    None => self.note = Some(("It needs a containment room, not this floor.".to_string(), Tone::Info)),
+                },
+                Key::Esc => self.screen = Screen::Offers { sel: offer },
+                _ => {}
+            },
             Screen::Shop { sel } => match k {
                 Key::Up => self.screen = Screen::Shop { sel: (sel + 3) % 4 },
                 Key::Down => self.screen = Screen::Shop { sel: (sel + 1) % 4 },
@@ -358,30 +385,21 @@ impl App {
         self.screen = if self.g().over.is_some() { Screen::Over } else { Screen::Main };
     }
 
-    fn key_main(&mut self, k: Key) {
+    fn move_cursor(&mut self, k: Key) {
         let (floor, col) = self.cur;
         match k {
-            Key::Up => {
-                if floor > 0 {
-                    self.cur = (floor - 1, if floor - 1 == 0 { col.min(1) } else { col });
-                }
-            }
-            Key::Down => {
-                if floor + 1 < FLOORS {
-                    self.cur = (floor + 1, if floor == 0 && col == 1 { 1 } else { col });
-                }
-            }
-            Key::Left => {
-                if col > 0 {
-                    self.cur = (floor, col - 1);
-                }
-            }
-            Key::Right => {
-                let max = if floor == 0 { 1 } else { COLS - 1 };
-                if col < max {
-                    self.cur = (floor, col + 1);
-                }
-            }
+            Key::Up if floor > 0 => self.cur = (floor - 1, if floor == 1 { col.min(1) } else { col }),
+            Key::Down if floor + 1 < FLOORS => self.cur = (floor + 1, col),
+            Key::Left if col > 0 => self.cur = (floor, col - 1),
+            Key::Right if col < if floor == 0 { 1 } else { COLS - 1 } => self.cur = (floor, col + 1),
+            _ => {}
+        }
+    }
+
+    fn key_main(&mut self, k: Key) {
+        let floor = self.cur.0;
+        match k {
+            Key::Up | Key::Down | Key::Left | Key::Right => self.move_cursor(k),
             Key::Enter => {
                 if floor == 0 {
                     self.screen = Screen::PickStaff { cell: None, sel: 0 };
@@ -423,7 +441,7 @@ impl App {
                 continue;
             }
             let from = break_spot(k);
-            let to = worker_spot(ci, per_room[ci]);
+            let to = worker_spot(before.cells[ci].room, per_room[ci]);
             per_room[ci] += 1;
             walkers.push(Walker { path: walk_path(from, to) });
         }
@@ -433,7 +451,7 @@ impl App {
         let after = if g.over.is_some() {
             Screen::Over
         } else if g.day != day {
-            Screen::Shop { sel: 0 }
+            if g.offers.is_empty() { Screen::Shop { sel: 0 } } else { Screen::Offers { sel: 0 } }
         } else {
             Screen::Main
         };
@@ -455,12 +473,18 @@ impl App {
             Screen::Log { scroll } => self.draw_log(&mut f, *scroll),
             Screen::Dossier { cell } => self.draw_dossier(&mut f, *cell),
             Screen::Test { sel } => self.draw_test(&mut f, *sel),
+            Screen::Offers { sel } => self.draw_offers(&mut f, *sel),
             s => {
                 let g = self.game.as_ref().unwrap();
                 self.draw_header(&mut f, g);
                 draw_facility(&mut f, g, self.works(), Some(self.cur), true, None, 0);
-                self.draw_log_tail(&mut f, g);
+                if let Screen::Place { offer } = s {
+                    self.draw_place(&mut f, *offer);
+                } else {
+                    self.draw_log_tail(&mut f, g);
+                }
                 match s {
+                    Screen::Place { .. } => {}
                     Screen::PickStaff { cell, sel } => self.draw_pick_staff(&mut f, *cell, *sel),
                     Screen::PickTester { cell, sel } => self.draw_pick_tester(&mut f, *cell, *sel),
                     Screen::PickCell { staff, sel } => self.draw_pick_cell(&mut f, *staff, *sel),
@@ -779,6 +803,63 @@ impl App {
         f.put_w(0, H - 1, W, " ↑↓ or letter to choose · Enter confirm · Esc back", Color::Dim);
     }
 
+    fn draw_offers(&self, f: &mut Frame, sel: usize) {
+        let g = self.game.as_ref().unwrap();
+        self.draw_header(f, g);
+        f.hline(2, Color::Dim);
+        f.put(3, 3, "THREE SEALED FILES AT THE GATE", Color::Gold);
+        f.put(36, 3, "You have to take one.", Color::Dim);
+        for (i, id) in g.offers.iter().enumerate() {
+            let k = data::kind(id);
+            let y = 5 + i * 6;
+            let on = i == sel;
+            let title = format!("File {}", ['A', 'B', 'C'][i.min(2)]);
+            f.panel(3, y, 74, 5, &title, if on { Color::Gold } else { Color::Dim });
+            f.put(6, y + 1, &format!("Threat {}", k.threat), threat_color(k.threat));
+            let mut info = format!("· containment {} {}", game::contain_name(k.contain), k.contain.symbol());
+            if k.nocturnal {
+                info.push_str(" · ☾ nocturnal");
+            }
+            let x = f.put(15, y + 1, &info, Color::Text);
+            f.put(x + 1, y + 1, &format!("· pays {} funds", Game::bounty(k)), Color::Green);
+            f.put(6, y + 2, "Escort's note:", Color::Dim);
+            f.put(6, y + 3, arrivals::clue(id), if on { Color::Bright } else { Color::Text });
+        }
+        f.put_w(0, H - 1, W, " ↑↓ choose · Enter take it, then pick its room", Color::Dim);
+    }
+
+    /// Under the map while placing an arrival: who it would live next to.
+    fn draw_place(&self, f: &mut Frame, offer: usize) {
+        let g = self.game.as_ref().unwrap();
+        let Some(id) = g.offers.get(offer) else { return };
+        let k = data::kind(id);
+        let x = f.put(1, BOTTOM + 1, "Where does it go? ", Color::Gold);
+        f.put(x, BOTTOM + 1, arrivals::clue(id), Color::Text);
+        let room = slot_at(self.cur.0, self.cur.1);
+        let mut y = BOTTOM + 2;
+        match room {
+            Some(r) if g.cell_in(r).is_none() => {
+                let near: Vec<&game::Cell> = g.cells.iter().filter(|c| game::adjacent(c.room, r)).collect();
+                if near.is_empty() {
+                    f.put(1, y, "No neighbours. Quiet.", Color::Dim);
+                }
+                for c in near {
+                    let x = f.put(1, y, &format!("Next to {} {}: ", data::icon(c.kind.id), c.kind.name), Color::Text);
+                    let known: Vec<usize> = [Game::effect_between(k, c.kind), Game::effect_between(c.kind, k)].into_iter().flatten().filter(|i| g.seen[*i]).collect();
+                    match known.first() {
+                        Some(&i) => f.put(x, y, if NEIGHBOURS[i].effect > 0 { "they don't get along" } else { "a calming influence" }, if NEIGHBOURS[i].effect > 0 { Color::Red } else { Color::Green }),
+                        None => f.put(x, y, "unknown", Color::Dim),
+                    };
+                    y += 1;
+                }
+            }
+            _ => {
+                f.put(1, y, "Pick an empty room.", Color::Dim);
+            }
+        }
+        f.put_w(0, H - 1, W, " ←↑↓→ rooms · Enter put it here · Esc other files", Color::Dim);
+    }
+
     fn draw_shop(&self, f: &mut Frame, sel: usize) {
         let g = self.game.as_ref().unwrap();
         f.panel(14, 5, 52, 11, &format!("Day {} begins · Funds {}", g.day, g.funds), Color::Gold);
@@ -834,6 +915,15 @@ impl App {
         f.put(2, 4, &info, Color::Dim);
         for (i, line) in wrap(k.blurb, 76).iter().take(2).enumerate() {
             f.put(2, 6 + i, line, Color::Text);
+        }
+        let seen: Vec<String> = NEIGHBOURS
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| g.seen[*i] && n.to == k.id)
+            .map(|(_, n)| format!("{} {}", if n.effect > 0 { "angered by" } else { "calmed by" }, data::kind(n.from).name))
+            .collect();
+        if !seen.is_empty() {
+            f.put_w(2, 8, 76, &format!("Next door: {}", seen.join(", ")), Color::Blue);
         }
         f.put(2, 9, &format!("WORK (research {}/{})", c.research.min(game::RESEARCH_STEPS[2]), game::RESEARCH_STEPS[2]), Color::Gold);
         for (row, w) in self.works().iter().enumerate() {
@@ -1019,22 +1109,17 @@ fn draw_facility(f: &mut Frame, g: &Game, works: Vec<Work>, cursor: Option<(usiz
         let (floor, col) = slot_pos(slot);
         let x0 = col * ROOM_W + 1;
         let y0 = floor_y(floor);
-        let Some(c) = g.cells.get(slot) else {
-            let next = slot == g.cells.len();
+        let cell = g.cell_in(slot);
+        let Some(c) = cell.map(|ci| &g.cells[ci]) else {
             for y in y0 + 1..y0 + FLOOR_H {
                 f.put(x0, y, &"░".repeat(ROOM_W - 1), Color::Dim);
             }
-            f.put(x0 + 6, y0 + 2, if next { " next arrival " } else { "    sealed    " }, Color::Dim);
+            f.put(x0 + 6, y0 + 2, "    sealed    ", Color::Dim);
             continue;
         };
         let k = c.kind;
         let name = k.name.strip_prefix("The ").unwrap_or(k.name);
-        let tcol = match k.threat {
-            0..=1 => Color::Green,
-            2 => Color::Blue,
-            3 => Color::Gold,
-            _ => Color::Red,
-        };
+        let tcol = threat_color(k.threat);
         let mut x = f.put(x0, y0 + 1, &format!("{} ", data::icon(k.id)), tcol);
         x = f.put(x, y0 + 1, &format!("#{} ", k.id), Color::Dim);
         let room = x0 + ROOM_W - 1;
@@ -1053,7 +1138,7 @@ fn draw_facility(f: &mut Frame, g: &Game, works: Vec<Work>, cursor: Option<(usiz
                         (None, Some((ci, w))) if !s.lost_next => (ci, w.short()),
                         _ => return None,
                     };
-                    (job.0 == slot).then(|| (s.name.clone(), job.1, s.body <= 1 || s.mind <= 1))
+                    (Some(job.0) == cell).then(|| (s.name.clone(), job.1, s.body <= 1 || s.mind <= 1))
                 })
                 .collect();
             for (i, (n, w, weak)) in workers.iter().take(2).enumerate() {
@@ -1090,7 +1175,7 @@ fn draw_facility(f: &mut Frame, g: &Game, works: Vec<Work>, cursor: Option<(usiz
         }
         // flashes after a shift
         if let Some(events) = events {
-            let worst = events.iter().filter(|(ci, _)| *ci == slot).map(|(_, o)| *o).max_by_key(|o| match o {
+            let worst = events.iter().filter(|(ci, _)| Some(*ci) == cell).map(|(_, o)| *o).max_by_key(|o| match o {
                 Outcome::Neutral => 0,
                 Outcome::Good => 1,
                 Outcome::Bad => 2,
@@ -1171,6 +1256,15 @@ fn walk_path(from: (usize, usize), to: (usize, usize)) -> Vec<(usize, usize)> {
         path.push((x, y));
     }
     path
+}
+
+fn threat_color(threat: u8) -> Color {
+    match threat {
+        0..=1 => Color::Green,
+        2 => Color::Blue,
+        3 => Color::Gold,
+        _ => Color::Red,
+    }
 }
 
 fn mood_color(m: Mood) -> Color {
@@ -1290,7 +1384,7 @@ mod tests {
         for k in data::KINDS {
             let mut app = App::new(1);
             press(&mut app, &[Key::Enter]);
-            app.g().cells[0] = game::Cell::new(data::kind(k.id));
+            app.g().cells[0] = game::Cell::new(data::kind(k.id), 0);
             app.g().staff[0].mind = 5;
             press(&mut app, &[Key::Char('t'), Key::Enter]);
             for st in STIMULI {
@@ -1362,6 +1456,12 @@ mod tests {
             let _ = app.render();
         }
         for _ in 0..80 {
+            if matches!(app.screen, Screen::Offers { .. }) {
+                assert!(app.render().text().contains("Escort's note"));
+                press(&mut app, &[Key::Down, Key::Enter]);
+                assert!(app.render().text().contains("Where does it go?"));
+                press(&mut app, &[Key::Enter]);
+            }
             app.key(Key::Char('c')); // leave the shop if open (does nothing elsewhere)
             app.key(Key::Char(' '));
             while app.tick() {

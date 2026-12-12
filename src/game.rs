@@ -1,5 +1,6 @@
 //! The rules: a branch, its cells and staff, three shifts a day for ten days.
 
+use crate::arrivals::NEIGHBOURS;
 use crate::chamber::{self, Stimulus};
 use crate::data::{self, Contain, Harm, Kind, React, Special, Trait, Work, KINDS, TRAITS, WORKS};
 use crate::rng::Rng;
@@ -15,6 +16,10 @@ pub const REINFORCE_COST: i32 = 8;
 pub const RESEARCH_STEPS: [u8; 3] = [3, 6, 10];
 /// Stimuli in one test session (one more for the Curious).
 pub const TEST_STEPS: u8 = 6;
+/// Containment rooms: three floors of three.
+pub const ROOMS: usize = 9;
+/// Files to choose from when something new arrives.
+pub const OFFERS: usize = 3;
 /// Findings per anomaly: two common, then two that only show while it's angry.
 pub const FINDINGS: usize = 4;
 
@@ -90,6 +95,8 @@ pub struct Staff {
 #[derive(Clone, Debug)]
 pub struct Cell {
     pub kind: &'static Kind,
+    /// Which containment room it's in, 0 to ROOMS-1, left to right and top to bottom.
+    pub room: usize,
     pub unrest: u8,
     pub research: u8,
     /// Which reactions the branch has learned, in WORKS order.
@@ -126,8 +133,8 @@ impl Mood {
 }
 
 impl Cell {
-    pub fn new(kind: &'static Kind) -> Self {
-        Cell { kind, unrest: 0, research: 0, known: [false; 5], rule_known: false, tended: false, breaches: 0, stimuli: [false; 6], angry_tried: [false; 6], found: [false; FINDINGS] }
+    pub fn new(kind: &'static Kind, room: usize) -> Self {
+        Cell { kind, room, unrest: 0, research: 0, known: [false; 5], rule_known: false, tended: false, breaches: 0, stimuli: [false; 6], angry_tried: [false; 6], found: [false; FINDINGS] }
     }
     pub fn limit(&self) -> u8 {
         self.kind.contain.limit()
@@ -201,6 +208,10 @@ pub struct Game {
     /// Room outcomes from the last shift, in order.
     pub events: Vec<(usize, Outcome)>,
     pub test: Option<Test>,
+    /// Sealed files waiting for a choice.
+    pub offers: Vec<&'static str>,
+    /// NEIGHBOURS entries the branch has seen happen.
+    pub seen: Vec<bool>,
     /// The chamber has been used this shift.
     pub chamber_used: bool,
 }
@@ -219,10 +230,10 @@ impl Game {
         pool.extend(high);
         pool.extend(mid);
         pool.extend(low); // popped from the end: low first, then mid, then high
-        let cells = start.iter().map(|id| Cell::new(data::kind(id))).collect();
+        let cells = start.iter().enumerate().map(|(i, id)| Cell::new(data::kind(id), i)).collect();
         let mut g = Game {
             seed, side, day: 1, shift: Shift::Morning, cells, staff: Vec::new(), output: 0, total_output: 0,
-            funds: 20, exposure: 0, strikes: 0, log: Vec::new(), pool, over: None, rng, events: Vec::new(), test: None, chamber_used: false,
+            funds: 20, exposure: 0, strikes: 0, log: Vec::new(), pool, over: None, rng, events: Vec::new(), test: None, chamber_used: false, offers: Vec::new(), seen: vec![false; NEIGHBOURS.len()],
         };
         for _ in 0..4 {
             g.add_staff();
@@ -298,6 +309,11 @@ impl Game {
         self.end_test();
         if self.over.is_some() {
             return;
+        }
+        if !self.offers.is_empty() {
+            // Nobody chose: the first file goes in the first free room.
+            let room = self.free_rooms()[0];
+            let _ = self.accept(0, room);
         }
         self.events.clear();
         self.say(format!("── Day {} · {} shift ──", self.day, self.shift.name()), Tone::Info);
@@ -742,6 +758,7 @@ impl Game {
     }
 
     fn end_day(&mut self) {
+        self.neighbours();
         for ci in 0..self.cells.len() {
             let c = &mut self.cells[ci];
             if !c.tended && !c.rule_known && c.kind.special != Special::Gentle {
@@ -772,10 +789,11 @@ impl Game {
             return;
         }
         if [3, 5, 7, 9].contains(&self.day) {
-            if let Some(id) = self.pool.pop() {
-                let k = data::kind(id);
-                self.cells.push(Cell::new(k));
-                self.say(format!("A new arrival is brought in under escort: {} (#{}).", k.name, k.id), Tone::Event);
+            shuffle(&mut self.pool, &mut self.rng);
+            let from = self.pool.len().saturating_sub(OFFERS);
+            self.offers = self.pool.split_off(from);
+            if !self.offers.is_empty() {
+                self.say("Three sealed files at the gate. The branch has to take one.", Tone::Event);
             }
         }
         if self.day >= 3 && self.rng.chance(30) {
@@ -801,6 +819,63 @@ impl Game {
             }
         }
         self.say(format!("Day {}. Quota: {} {}.", self.day, self.quota(), self.side.output()), Tone::Event);
+    }
+
+    // ── Arrivals and neighbours ──
+
+    pub fn cell_in(&self, room: usize) -> Option<usize> {
+        self.cells.iter().position(|c| c.room == room)
+    }
+
+    pub fn free_rooms(&self) -> Vec<usize> {
+        (0..ROOMS).filter(|r| self.cell_in(*r).is_none()).collect()
+    }
+
+    /// Paid on arrival: the worse it is, the more it's worth to whoever sent it.
+    pub fn bounty(k: &Kind) -> i32 {
+        k.threat as i32 * 4
+    }
+
+    /// Takes in one of the offered files and puts it in a free room. The others go elsewhere for now.
+    pub fn accept(&mut self, offer: usize, room: usize) -> Result<(), &'static str> {
+        if offer >= self.offers.len() {
+            return Err("No such file.");
+        }
+        if room >= ROOMS || self.cell_in(room).is_some() {
+            return Err("That room is taken.");
+        }
+        let mut offers = std::mem::take(&mut self.offers);
+        let k = data::kind(offers.remove(offer));
+        self.pool.extend(offers);
+        self.cells.push(Cell::new(k, room));
+        let pay = Self::bounty(k);
+        self.funds += pay;
+        self.say(format!("{} (#{}) is brought in under escort. {pay} funds for taking it.", k.name, k.id), Tone::Event);
+        Ok(())
+    }
+
+    /// What `from` would do to `to` next door: an index in NEIGHBOURS.
+    pub fn effect_between(from: &Kind, to: &Kind) -> Option<usize> {
+        NEIGHBOURS.iter().position(|n| n.from == from.id && n.to == to.id)
+    }
+
+    /// Overnight, rooms side by side (or one above the other) affect each other.
+    fn neighbours(&mut self) {
+        for a in 0..self.cells.len() {
+            for b in 0..self.cells.len() {
+                if a == b || !adjacent(self.cells[a].room, self.cells[b].room) {
+                    continue;
+                }
+                let Some(i) = Self::effect_between(self.cells[a].kind, self.cells[b].kind) else { continue };
+                let effect = NEIGHBOURS[i].effect;
+                if effect < 0 && self.cells[b].unrest == 0 && self.seen[i] {
+                    continue; // nothing to calm, nothing new to see
+                }
+                self.cells[b].unrest = self.cells[b].unrest.saturating_add_signed(effect);
+                self.seen[i] = true;
+                self.say(NEIGHBOURS[i].text, if effect > 0 { Tone::Bad } else { Tone::Good });
+            }
+        }
     }
 
     fn check_over(&mut self) {
@@ -866,6 +941,12 @@ impl Game {
     }
 }
 
+/// Rooms that share a wall or a floor.
+pub fn adjacent(a: usize, b: usize) -> bool {
+    let (fa, ca, fb, cb) = (a / 3, a % 3, b / 3, b % 3);
+    (fa == fb && ca.abs_diff(cb) == 1) || (ca == cb && fa.abs_diff(fb) == 1)
+}
+
 fn patron(side: Side) -> &'static str {
     match side {
         Side::Bureau => "Patrons' office",
@@ -910,7 +991,7 @@ mod tests {
 
     fn game_with(ids: &[&'static str], side: Side) -> Game {
         let mut g = Game::new(7, side);
-        g.cells = ids.iter().map(|id| Cell::new(data::kind(id))).collect();
+        g.cells = ids.iter().enumerate().map(|(i, id)| Cell::new(data::kind(id), i)).collect();
         g
     }
 
@@ -1125,6 +1206,34 @@ mod tests {
         g.staff[0].mind = 1;
         g.stimulate(Stimulus::Approach);
         assert_eq!(g.staff[0].gone.as_deref(), Some("accepted the drink"));
+    }
+
+    #[test]
+    fn neighbours_stir_or_calm_each_other_overnight() {
+        let mut g = game_with(&["8840", "3947"], Side::Bureau);
+        g.cells[1].tended = true; // no ordinary drift
+        g.end_day();
+        assert_eq!(g.cells[1].unrest, 1);
+        g.cells[1].room = 8; // out of reach
+        g.cells[1].tended = true;
+        g.end_day();
+        assert_eq!(g.cells[1].unrest, 1);
+        assert!(adjacent(0, 3) && adjacent(4, 5) && !adjacent(2, 3) && !adjacent(0, 4));
+    }
+
+    #[test]
+    fn arrivals_are_a_choice() {
+        let mut g = Game::new(5, Side::Bureau);
+        g.end_day();
+        g.end_day(); // day 3
+        assert_eq!(g.offers.len(), 3);
+        let (pick, pool) = (g.offers[1], g.pool.len());
+        assert!(g.accept(1, 0).is_err()); // occupied
+        g.accept(1, 7).unwrap();
+        assert_eq!(g.cells[3].kind.id, pick);
+        assert_eq!(g.cell_in(7), Some(3));
+        assert_eq!(g.pool.len(), pool + 2); // the other two may come back
+        assert!(g.offers.is_empty());
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! The rules live in `game`, the screens in `ui`; `main.rs` runs it in a terminal and the
 //! exported functions below run it in a browser (WebAssembly).
 
+pub mod arrivals;
 pub mod chamber;
 pub mod data;
 pub mod frame;
