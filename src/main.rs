@@ -14,6 +14,10 @@ fn main() {
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J");
     let mut app = App::new(seed);
+    let save = save_path();
+    if let Some(text) = save.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+        app.load_archive(&text);
+    }
     // Keys come from a reader thread so the screen can animate between key presses.
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -51,12 +55,30 @@ fn main() {
                 app.tick();
             }
         }
+        if let (Some(text), Some(p)) = (app.unsaved(), &save) {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(p, text);
+        }
         if app.quit {
             break;
         }
     }
     let _ = write!(out, "\x1b[0m\x1b[?25h\x1b[?1049l");
     let _ = out.flush();
+}
+
+/// Where the archive is kept: next to other app data, per user.
+fn save_path() -> Option<std::path::PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
+    };
+    base.map(|b| b.join("reach-branch").join("archive.txt"))
 }
 
 /// Turns raw terminal bytes into keys (arrow keys arrive as ESC [ A..D).

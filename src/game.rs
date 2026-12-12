@@ -250,6 +250,8 @@ pub struct Escape {
     pub tired: Option<usize>,
     /// What was used last turn: the same thing doesn't work twice in a row.
     pub last: Option<Stimulus>,
+    /// The door was held last turn: it won't hold again straight away.
+    pub held: bool,
     pub lines: Vec<(String, Tone)>,
     /// Some(true) once it's back in its room, Some(false) if it got out.
     pub result: Option<bool>,
@@ -311,8 +313,8 @@ impl Game {
     pub fn quota(&self) -> u32 {
         let d = self.day as u32;
         match self.side {
-            Side::Bureau => 4 + d * 2,
-            Side::Collector => 5 + d * 3,
+            Side::Bureau => 6 + d * 5,
+            Side::Collector => 4 + d,
         }
     }
 
@@ -927,12 +929,14 @@ impl Game {
         }
         if !self.escapes.iter().any(|e| e.cell == ci) {
             let fury = match kind.threat {
-                0..=2 => 3,
-                3 => 4,
-                _ => 5,
+                0..=2 => 4,
+                3 => 5,
+                _ => 6,
             };
+            // Somebody always hears something, even if it's stopped at the first door.
+            self.exposure = (self.exposure + 1).min(EXPOSURE_MAX);
             self.escapes.push(Escape {
-                cell: ci, path: way_out(self.cells[ci].room), fury, fury_max: fury, tired: None, last: None,
+                cell: ci, path: way_out(self.cells[ci].room), fury, fury_max: fury, tired: None, last: None, held: false,
                 lines: vec![(format!("{} is loose. {}", kind.name, kind.breach), Tone::Bad)], result: None,
             });
         }
@@ -972,6 +976,9 @@ impl Game {
         let mut held = false;
         match what {
             Response::Hold => {
+                if e.held {
+                    return Err("The door won't hold twice in a row.");
+                }
                 held = true;
                 self.escape_line(format!("{first} holds the door. It doesn't get through, this time."), Tone::Info);
                 self.hurt(si, ci, 1, kind.harm);
@@ -1017,6 +1024,7 @@ impl Game {
         }
         let e = &mut self.escapes[0];
         e.tired = Some(si);
+        e.held = held;
         if e.fury == 0 {
             e.result = Some(true);
             self.cells[ci].unrest = 1;
@@ -1362,11 +1370,11 @@ mod tests {
         g.run_shift();
         assert_eq!(g.cells[0].breaches, 1);
         assert_eq!(g.cells[0].unrest, 2);
-        assert_eq!(g.exposure, 0); // not yet: it still has to get out
+        assert_eq!(g.exposure, 1); // the rest only if it gets out
         assert_eq!(g.escapes.len(), 1);
         g.assign(0, None).unwrap();
         g.run_shift(); // nobody deals with it
-        assert_eq!(g.exposure, 1);
+        assert_eq!(g.exposure, 2);
         assert!(g.escapes.is_empty());
     }
 
@@ -1508,7 +1516,7 @@ mod tests {
 
     #[test]
     fn a_breach_can_be_calmed_with_what_tests_taught() {
-        let mut g = loose("3947"); // fury 4
+        let mut g = loose("3947"); // fury 5
         assert_eq!(g.escapes[0].path, vec![(1, 0), (1, 1), (1, 2), (0, 1), (0, 0)]);
         g.respond(0, Response::Use(Stimulus::Object)).unwrap(); // -2
         assert!(g.respond(0, Response::Use(Stimulus::Silence)).is_err()); // out of breath
@@ -1518,7 +1526,7 @@ mod tests {
         assert_eq!(g.escapes[0].result, Some(true));
         g.close_escape();
         assert!(g.escapes.is_empty());
-        assert_eq!((g.exposure, g.cells[0].unrest), (0, 1));
+        assert_eq!((g.exposure, g.cells[0].unrest), (1, 1));
     }
 
     #[test]
@@ -1528,13 +1536,14 @@ mod tests {
         g.respond(0, Response::Hold).unwrap();
         assert_eq!(g.escapes[0].path, at);
         assert_eq!(g.staff[0].mind, mind - 1);
+        assert!(g.respond(1, Response::Hold).is_err()); // or it could be held forever
         for t in 0..5 {
             // food and coming close do nothing to him
             let st = if t % 2 == 0 { Stimulus::Food } else { Stimulus::Approach };
             g.respond(1 - t % 2, Response::Use(st)).unwrap();
         }
         assert_eq!(g.escapes[0].result, Some(false));
-        assert_eq!(g.exposure, 3);
+        assert_eq!(g.exposure, 4); // 1 for the breach, 3 for his threat
     }
 
     #[test]

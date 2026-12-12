@@ -14,6 +14,23 @@
   const seed = Math.floor(Math.random() * 2 ** 32);
   rb.rb_start(seed >>> 0, Date.now() >>> 0);
 
+  // The archive (findings kept between runs) lives in this browser's storage.
+  const SAVE = 'reach-branch-archive';
+  try {
+    const saved = new TextEncoder().encode(localStorage.getItem(SAVE) || '');
+    if (saved.length) {
+      const at = rb.rb_in_ptr(saved.length);
+      new Uint8Array(rb.memory.buffer, at, saved.length).set(saved);
+      rb.rb_load();
+    }
+  } catch { /* storage blocked: play without an archive */ }
+  function saveArchive() {
+    const len = rb.rb_save();
+    if (!len) return;
+    const text = new TextDecoder().decode(new Uint8Array(rb.memory.buffer, rb.rb_out_ptr(), len));
+    try { localStorage.setItem(SAVE, text); } catch { /* same */ }
+  }
+
   ctx.font = FONT;
   const cw = Math.ceil(ctx.measureText('M').width);
   const ch = Math.ceil(FONT_PX * 1.35);
@@ -63,6 +80,7 @@
   }
   function send(code) {
     rb.rb_key(code);
+    saveArchive();
     draw();
     animate();
   }

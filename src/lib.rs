@@ -2,6 +2,7 @@
 //! The rules live in `game`, the screens in `ui`; `main.rs` runs it in a terminal and the
 //! exported functions below run it in a browser (WebAssembly).
 
+pub mod archive;
 pub mod arrivals;
 pub mod chamber;
 pub mod data;
@@ -18,6 +19,33 @@ mod web {
 
     static APP: Mutex<Option<App>> = Mutex::new(None);
     static OUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    static IN: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    /// Makes room for a saved archive of `len` bytes and returns where to write it.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rb_in_ptr(len: u32) -> *mut u8 {
+        let mut input = IN.lock().unwrap();
+        *input = vec![0; len as usize];
+        input.as_mut_ptr()
+    }
+
+    /// Loads the archive written at rb_in_ptr.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rb_load() {
+        let text = String::from_utf8_lossy(&IN.lock().unwrap()).into_owned();
+        if let Some(app) = APP.lock().unwrap().as_mut() {
+            app.load_archive(&text);
+        }
+    }
+
+    /// Writes the archive to the output buffer if it changed. Returns its length, or 0.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rb_save() -> u32 {
+        let text = APP.lock().unwrap().as_mut().and_then(|a| a.unsaved()).unwrap_or_default();
+        let mut out = OUT.lock().unwrap();
+        *out = text.into_bytes();
+        out.len() as u32
+    }
 
     /// Starts the app with a seed (two halves, since JS numbers are 53-bit).
     #[unsafe(no_mangle)]

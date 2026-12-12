@@ -4,6 +4,7 @@
 //! containment floors below, and an elevator shaft on the right. Shifts are animated: staff walk
 //! from the break room down the shaft to their rooms, then each room flashes with what happened.
 
+use crate::archive::Archive;
 use crate::arrivals::{self, NEIGHBOURS};
 use crate::chamber::{self, STIMULI};
 use crate::data::{self, React, Work, WORKS};
@@ -26,6 +27,8 @@ pub enum Key {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Screen {
     Title { sel: usize },
+    /// Everything filed over all runs.
+    Archive { sel: usize },
     Main,
     /// Choose a staff member: for a room (cell) or from the roster (None).
     PickStaff { cell: Option<usize>, sel: usize },
@@ -105,6 +108,11 @@ pub struct App {
     seed: u64,
     note: Option<(String, Tone)>,
     anim: Option<Anim>,
+    pub archive: Archive,
+    /// The archive changed since it was last saved.
+    dirty: bool,
+    /// This run is already in the records.
+    recorded: bool,
     /// Where to go once the current breaches are dealt with.
     next: Screen,
     /// Frames left of the anomaly reacting in the chamber.
@@ -119,7 +127,27 @@ const SIDES: [(Side, &str, &str); 2] = [
 
 impl App {
     pub fn new(seed: u64) -> Self {
-        App { game: None, screen: Screen::Title { sel: 0 }, cur: (1, 0), seed, note: None, anim: None, next: Screen::Main, pulse: 0, quit: false }
+        App { game: None, screen: Screen::Title { sel: 0 }, cur: (1, 0), seed, note: None, anim: None, archive: Archive::default(), dirty: false, recorded: false, next: Screen::Main, pulse: 0, quit: false }
+    }
+
+    pub fn load_archive(&mut self, text: &str) {
+        self.archive = Archive::load(text);
+    }
+
+    /// The archive as text, if it changed since the last call.
+    pub fn unsaved(&mut self) -> Option<String> {
+        std::mem::take(&mut self.dirty).then(|| self.archive.save())
+    }
+
+    /// Files what the run has learned; records it once it's over.
+    fn update_archive(&mut self) {
+        let Some(g) = &self.game else { return };
+        self.dirty |= self.archive.file(g);
+        if g.over.is_some() && !self.recorded {
+            self.archive.finish(g);
+            self.recorded = true;
+            self.dirty = true;
+        }
     }
 
     fn g(&mut self) -> &mut Game {
@@ -238,6 +266,11 @@ impl App {
     }
 
     pub fn key(&mut self, k: Key) {
+        self.press(k);
+        self.update_archive();
+    }
+
+    fn press(&mut self, k: Key) {
         if self.anim.is_some() {
             self.finish_anim(); // any key skips the animation
             return;
@@ -245,9 +278,15 @@ impl App {
         self.note = None;
         match self.screen.clone() {
             Screen::Title { sel } => match k {
-                Key::Up | Key::Down => self.screen = Screen::Title { sel: 1 - sel },
+                Key::Up => self.screen = Screen::Title { sel: (sel + 2) % 3 },
+                Key::Down => self.screen = Screen::Title { sel: (sel + 1) % 3 },
+                Key::Char('a') => self.screen = Screen::Archive { sel: 0 },
+                Key::Enter | Key::Char(' ') if sel == SIDES.len() => self.screen = Screen::Archive { sel: 0 },
                 Key::Enter | Key::Char(' ') => {
-                    self.game = Some(Game::new(self.seed, SIDES[sel].0));
+                    let mut g = Game::new(self.seed, SIDES[sel].0);
+                    self.archive.brief(&mut g);
+                    self.game = Some(g);
+                    self.recorded = false;
                     self.seed = self.seed.wrapping_add(0x9E37_79B9);
                     self.cur = (1, 0);
                     self.screen = Screen::Main;
@@ -255,6 +294,14 @@ impl App {
                 Key::Char('q') | Key::Esc => self.quit = true,
                 _ => {}
             },
+            Screen::Archive { sel } => {
+                let n = data::KINDS.len();
+                match k {
+                    Key::Up | Key::Left => self.screen = Screen::Archive { sel: (sel + n - 1) % n },
+                    Key::Down | Key::Right => self.screen = Screen::Archive { sel: (sel + 1) % n },
+                    _ => self.screen = Screen::Title { sel: 2 },
+                }
+            }
             Screen::Main => self.key_main(k),
             Screen::PickStaff { cell, sel } => {
                 let roster = self.roster();
@@ -383,7 +430,11 @@ impl App {
                 Key::Up | Key::Down | Key::Left | Key::Right => self.move_cursor(k),
                 Key::Enter | Key::Char(' ') => match slot_at(self.cur.0, self.cur.1) {
                     Some(room) => match self.g().accept(offer, room) {
-                        Ok(()) => self.screen = Screen::Shop { sel: 0 },
+                        Ok(()) => {
+                            let archive = self.archive.clone();
+                            archive.brief(self.g());
+                            self.screen = Screen::Shop { sel: 0 };
+                        }
                         Err(e) => self.note = Some((e.to_string(), Tone::Bad)),
                     },
                     None => self.note = Some(("It needs a containment room, not this floor.".to_string(), Tone::Info)),
@@ -558,6 +609,7 @@ impl App {
         }
         match &self.screen {
             Screen::Title { sel } => self.draw_title(&mut f, *sel),
+            Screen::Archive { sel } => self.draw_archive(&mut f, *sel),
             Screen::Over => self.draw_over(&mut f),
             Screen::Help => self.draw_help(&mut f),
             Screen::Log { scroll } => self.draw_log(&mut f, *scroll),
@@ -652,8 +704,18 @@ impl App {
                 f.highlight(12, y, 56);
             }
         }
-        f.put(12, 19, "Ten days. Three shifts a day. Learn every rule before it costs you.", Color::Text);
-        f.put(12, 21, "↑↓ choose · Enter start · q quit", Color::Dim);
+        let on = sel == SIDES.len();
+        let x = f.put(12, 18, if on { "▸ The archive  " } else { "  The archive  " }, if on { Color::Bright } else { Color::Text });
+        let mut line = format!("{}/{} findings", self.archive.count(), Archive::total());
+        if self.archive.runs > 0 {
+            line.push_str(&format!(" · {} of {} runs won · best {}", self.archive.wins, self.archive.runs, self.archive.best));
+        }
+        f.put(x, 18, &line, Color::Violet);
+        if on {
+            f.highlight(12, 18, 56);
+        }
+        f.put(12, 20, "Ten days. Three shifts a day. Learn every rule before it costs you.", Color::Text);
+        f.put(12, 22, "↑↓ choose · Enter start · q quit", Color::Dim);
         f.put(12, 23, &format!("seed {}", self.seed), Color::Dim);
     }
 
@@ -933,8 +995,8 @@ impl App {
                 f.put(x, floor_y(fl) + 2, if fl == 0 { "«" } else if co < COLS - 1 { "»" } else { "↑" }, Color::Red);
             }
             room_border(f, col, floor, if self.pulse % 2 == 0 { Color::Red } else { Color::Bright });
-            let (x, w) = if floor == 0 && col == 1 { (COLS * ROOM_W - 16, 12) } else { (col * ROOM_W + 13, 12) };
-            f.put_w(x, floor_y(floor) + 2, w, &format!(" {0} LOOSE {0} ", data::icon(k.id)), Color::Red);
+            let (x, dy) = if floor == 0 && col == 1 { (COLS * ROOM_W - 16, 1) } else { (col * ROOM_W + 13, 2) };
+            f.put_w(x, floor_y(floor) + dy, 12, &format!(" {0} LOOSE {0} ", data::icon(k.id)), Color::Red);
         }
         let y = BOTTOM + 1;
         let x = f.put(1, y, &format!("BREACH · {}  ", k.name), Color::Red);
@@ -984,7 +1046,7 @@ impl App {
                 x += 1;
             }
             let start = x;
-            x = f.put(x, y + 2, "[h]Hold", if act == STIMULI.len() { Color::Bright } else { Color::Text });
+            x = f.put(x, y + 2, "[h]Hold", if e.held { Color::Dim } else if act == STIMULI.len() { Color::Bright } else { Color::Text });
             if act == STIMULI.len() {
                 f.highlight(start, y + 2, x - start);
             }
@@ -1006,6 +1068,62 @@ impl App {
         f.put_w(0, H - 1, W, hint, if e.result.is_some() { Color::Gold } else { Color::Dim });
     }
 
+    /// The archive: every anomaly on the left, the chosen file on the right.
+    fn draw_archive(&self, f: &mut Frame, sel: usize) {
+        let a = &self.archive;
+        let x = f.put(2, 0, "THE ARCHIVE", Color::Gold);
+        f.put(x + 2, 0, &format!("{}/{} findings filed · {} runs, {} won · best score {}", a.count(), Archive::total(), a.runs, a.wins, a.best), Color::Dim);
+        f.hline(1, Color::Dim);
+        for (i, k) in data::KINDS.iter().enumerate() {
+            let y = 3 + i;
+            let on = i == sel;
+            f.put(1, y, if on { "▸" } else { " " }, Color::Gold);
+            for (n, found) in a.found[i].iter().enumerate() {
+                f.put(3 + n, y, if *found { "◆" } else { "◇" }, if !*found { Color::Dim } else if n < 2 { Color::Green } else { Color::Violet });
+            }
+            let name = if a.met(k.id) { format!("#{} {}", k.id, k.name.strip_prefix("The ").unwrap_or(k.name)) } else { "#???? not met yet".to_string() };
+            f.put_w(9, y, 26, &name, if on { Color::Bright } else if a.met(k.id) { Color::Text } else { Color::Dim });
+            if on {
+                f.highlight(1, y, 34);
+            }
+        }
+        let k = &data::KINDS[sel];
+        if a.met(k.id) {
+            let x = f.put(38, 3, &format!("{} ", data::icon(k.id)), threat_color(k.threat));
+            f.put(x, 3, k.name, Color::Bright);
+            let mut y = 4;
+            for l in wrap(k.blurb, 40) {
+                f.put(38, y, &l, Color::Dim);
+                y += 1;
+            }
+            y += 1;
+            for n in 0..game::FINDINGS {
+                if a.found[sel][n] {
+                    for (i, l) in wrap(&game::finding_text(k.id, n).replace("{w}", "the listener"), 38).iter().enumerate() {
+                        f.put(38, y, if i == 0 { "◆" } else { " " }, if n < 2 { Color::Green } else { Color::Violet });
+                        f.put(40, y, l, Color::Text);
+                        y += 1;
+                    }
+                } else {
+                    f.put(38, y, if n < 2 { "◇ test it further" } else { "◇ only shows when it's angry" }, Color::Dim);
+                    y += 1;
+                }
+            }
+            if a.closed(k.id) {
+                y += 1;
+                for l in wrap(&format!("Rule: {}", k.rule), 40) {
+                    f.put(38, y, &l, Color::Bright);
+                    y += 1;
+                }
+                f.put(38, y, "File closed: its work is known from day 1.", Color::Gold);
+            }
+        } else {
+            f.put(38, 3, "Nothing on file.", Color::Dim);
+            f.put(38, 5, "Test it in the chamber to start its file.", Color::Dim);
+        }
+        f.put_w(0, H - 1, W, " ↑↓ files · any other key back", Color::Dim);
+    }
+
     fn draw_offers(&self, f: &mut Frame, sel: usize) {
         let g = self.game.as_ref().unwrap();
         self.draw_header(f, g);
@@ -1016,7 +1134,8 @@ impl App {
             let k = data::kind(id);
             let y = 5 + i * 6;
             let on = i == sel;
-            let title = format!("File {}", ['A', 'B', 'C'][i.min(2)]);
+            let letter = ['A', 'B', 'C'][i.min(2)];
+            let title = if self.archive.met(id) { format!("File {letter} · the archive knows this one: {}", k.name) } else { format!("File {letter}") };
             f.panel(3, y, 74, 5, &title, if on { Color::Gold } else { Color::Dim });
             f.put(6, y + 1, &format!("Threat {}", k.threat), threat_color(k.threat));
             let mut info = format!("· containment {} {}", game::contain_name(k.contain), k.contain.symbol());
@@ -1194,14 +1313,14 @@ impl App {
             ("four findings only show while it's ANGRY, close to a breach. Find all four", Color::Text),
             ("to learn its rule: no more overnight drift, and its work pays 1 more.", Color::Text),
             ("", Color::Text),
-            ("The bar in each room is its mood. Full is a BREACH: staff hurt, Exposure up.", Color::Text),
-            ("Rooms nobody calmed drift up overnight. ☾ ones are worse on the night shift.", Color::Text),
-            ("", Color::Text),
-            ("Staff resting in the break room recover. Body 0: dead. Mind 0: they quit.", Color::Text),
+            ("A full mood bar is a BREACH (Exposure +1). It heads for the exit: send people", Color::Text),
+            ("to calm it with what tests taught you, or hold a door. Outside, it costs more.", Color::Text),
+            ("Rooms nobody calmed drift up overnight, and some neighbours upset each other.", Color::Text),
+            ("Rest heals. Body 0: dead. Mind 0: they crack (or rise to it); twice, they quit.", Color::Text),
             ("Miss a day's quota: a strike. 3 strikes or full Exposure ends it; last 10 days.", Color::Text),
             ("", Color::Text),
             ("B.A.C.: safe work and tests earn Data.  Collector: only Extract earns Energy;", Color::Dim),
-            ("findings are sold for funds.", Color::Dim),
+            ("findings are sold for funds. Findings stay in the archive for your next runs.", Color::Dim),
         ];
         for (i, (t, c)) in lines.iter().enumerate() {
             debug_assert!(t.chars().count() < W, "help line too long: {t}");
@@ -1618,6 +1737,38 @@ mod tests {
                 assert!(text.contains("Rule:") && !text.contains("{w}"), "{}", k.name);
             }
         }
+    }
+
+    #[test]
+    fn the_archive_survives_the_run() {
+        let mut app = App::new(6);
+        press(&mut app, &[Key::Enter, Key::Char('t'), Key::Enter]);
+        assert!(app.unsaved().is_none());
+        press(&mut app, &[Key::Char('f'), Key::Char('l')]); // two kinds of stimulus: a first finding
+        settle(&mut app);
+        let saved = app.unsaved().expect("a finding was filed");
+        assert!(app.unsaved().is_none());
+
+        let mut later = App::new(6);
+        later.load_archive(&saved);
+        assert!(later.render().text().contains("1/48 findings"));
+        press(&mut later, &[Key::Up, Key::Enter]);
+        for _ in data::KINDS {
+            assert!(later.render().text().contains("THE ARCHIVE"));
+            press(&mut later, &[Key::Down]);
+        }
+        press(&mut later, &[Key::Esc]);
+        assert!(matches!(later.screen, Screen::Title { .. }));
+    }
+
+    #[test]
+    fn a_finished_run_is_recorded_once() {
+        let mut app = App::new(3);
+        press(&mut app, &[Key::Enter]);
+        app.g().over = Some(Ending::Won);
+        app.screen = Screen::Over;
+        press(&mut app, &[Key::Char('x'), Key::Char('x'), Key::Enter]);
+        assert_eq!((app.archive.runs, app.archive.wins), (1, 1));
     }
 
     #[test]
