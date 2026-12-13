@@ -4,13 +4,15 @@
 //! containment floors below, and an elevator shaft on the right. Shifts are animated: staff walk
 //! from the break room down the shaft to their rooms, then each room flashes with what happened.
 
-use crate::archive::Archive;
+mod menu;
+
+use crate::archive::{Archive, SavedRun};
 use crate::arrivals::{self, NEIGHBOURS};
 use crate::chamber::{self, STIMULI};
 use crate::data::{self, React, Work, WORKS};
 use crate::frame::{meter, wrap, Color, Frame, H, W};
 use crate::people::Strain;
-use crate::game::{self, Ending, Game, Mood, Outcome, Response, Shift, Side, Tone, DAYS, EXPOSURE_MAX, STAT_MAX, STRIKES_MAX};
+use crate::game::{self, Game, Mood, Outcome, Response, Shift, Side, Tone, DAYS, EXPOSURE_MAX, STAT_MAX, STRIKES_MAX};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -21,12 +23,24 @@ pub enum Key {
     Enter,
     Esc,
     Tab,
+    /// Leave the game from anywhere (Ctrl+C).
+    Quit,
     Char(char),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Screen {
     Title { sel: usize },
+    /// Who to work for (JOBS), before a new run.
+    Side { sel: usize },
+    Briefing { page: usize },
+    /// The morning report and the note on the desk.
+    Memo,
+    Pause { sel: usize },
+    Guide { page: usize },
+    Options { sel: usize },
+    Confirm { ask: menu::Ask, yes: bool },
+    Credits,
     /// Everything filed over all runs.
     Archive { sel: usize },
     Main,
@@ -49,7 +63,6 @@ enum Screen {
     Shop { sel: usize },
     Reinforce { sel: usize },
     Log { scroll: usize },
-    Help,
     Over,
 }
 
@@ -111,6 +124,12 @@ pub struct App {
     pub archive: Archive,
     /// The archive changed since it was last saved.
     dirty: bool,
+    /// The run in progress, as it's saved.
+    run: Option<SavedRun>,
+    /// Where the guide, options and other side screens go back to.
+    back: Screen,
+    /// Frames of the main menu's background.
+    clock: u32,
     /// This run is already in the records.
     recorded: bool,
     /// Where to go once the current breaches are dealt with.
@@ -120,23 +139,20 @@ pub struct App {
     pub quit: bool,
 }
 
-const SIDES: [(Side, &str, &str); 2] = [
-    (Side::Bureau, "B.A.C. branch director", "Contain, study, keep it quiet. The Patrons pay for Data."),
-    (Side::Collector, "Skarn Works site lead", "Harvest the anomalies for 'energy'. The board pays for output."),
-];
-
 impl App {
     pub fn new(seed: u64) -> Self {
-        App { game: None, screen: Screen::Title { sel: 0 }, cur: (1, 0), seed, note: None, anim: None, archive: Archive::default(), dirty: false, recorded: false, next: Screen::Main, pulse: 0, quit: false }
+        App { game: None, screen: Screen::Title { sel: 0 }, cur: (1, 0), seed, note: None, anim: None, archive: Archive::default(), dirty: false, run: None, back: Screen::Title { sel: 0 }, clock: 1, recorded: false, next: Screen::Main, pulse: 0, quit: false }
     }
 
-    pub fn load_archive(&mut self, text: &str) {
+    /// Reads what `unsaved` wrote: the archive, the options and any run in progress.
+    pub fn load(&mut self, text: &str) {
         self.archive = Archive::load(text);
+        self.run = SavedRun::load(text);
     }
 
-    /// The archive as text, if it changed since the last call.
+    /// The save file's text, if it changed since the last call.
     pub fn unsaved(&mut self) -> Option<String> {
-        std::mem::take(&mut self.dirty).then(|| self.archive.save())
+        std::mem::take(&mut self.dirty).then(|| self.archive.save() + &self.run.as_ref().map(|r| r.save()).unwrap_or_default())
     }
 
     /// Files what the run has learned; records it once it's over.
@@ -146,6 +162,7 @@ impl App {
         if g.over.is_some() && !self.recorded {
             self.archive.finish(g);
             self.recorded = true;
+            self.run = None;
             self.dirty = true;
         }
     }
@@ -265,8 +282,44 @@ impl App {
         }
     }
 
+    /// The main menu has something moving in the background.
+    pub fn idling(&self) -> bool {
+        matches!(self.screen, Screen::Title { .. }) && self.archive.settings.animations
+    }
+
+    /// Moves that background one frame (about 400 ms). Returns whether to redraw.
+    pub fn idle(&mut self) -> bool {
+        self.clock += self.idling() as u32;
+        self.idling()
+    }
+
+    /// Ends any animation at once.
+    fn skip(&mut self) {
+        self.finish_anim();
+        self.pulse = 0;
+    }
+
     pub fn key(&mut self, k: Key) {
+        let k = match k {
+            Key::Quit => {
+                self.quit = true;
+                return;
+            }
+            Key::Char(c) if c == ' ' || c.is_ascii_graphic() => Key::Char(c.to_ascii_lowercase()),
+            Key::Char(_) => Key::Char('0'), // no key of ours, but it still counts as "any key"
+            k => k,
+        };
+        // Keys that only skip an animation, or that open a menu, aren't part of the run.
+        let skips = self.anim.is_some() || (self.screen == Screen::Moment && self.pulse > 0);
+        let in_run = self.game.is_some() && !skips && !self.outside_run();
+        let from_map = self.screen == Screen::Main;
         self.press(k);
+        if !self.archive.settings.animations {
+            self.skip();
+        }
+        if in_run && !(from_map && matches!(self.screen, Screen::Pause { .. } | Screen::Guide { .. })) {
+            self.record(k);
+        }
         self.update_archive();
     }
 
@@ -277,31 +330,6 @@ impl App {
         }
         self.note = None;
         match self.screen.clone() {
-            Screen::Title { sel } => match k {
-                Key::Up => self.screen = Screen::Title { sel: (sel + 2) % 3 },
-                Key::Down => self.screen = Screen::Title { sel: (sel + 1) % 3 },
-                Key::Char('a') => self.screen = Screen::Archive { sel: 0 },
-                Key::Enter | Key::Char(' ') if sel == SIDES.len() => self.screen = Screen::Archive { sel: 0 },
-                Key::Enter | Key::Char(' ') => {
-                    let mut g = Game::new(self.seed, SIDES[sel].0);
-                    self.archive.brief(&mut g);
-                    self.game = Some(g);
-                    self.recorded = false;
-                    self.seed = self.seed.wrapping_add(0x9E37_79B9);
-                    self.cur = (1, 0);
-                    self.screen = Screen::Main;
-                }
-                Key::Char('q') | Key::Esc => self.quit = true,
-                _ => {}
-            },
-            Screen::Archive { sel } => {
-                let n = data::KINDS.len();
-                match k {
-                    Key::Up | Key::Left => self.screen = Screen::Archive { sel: (sel + n - 1) % n },
-                    Key::Down | Key::Right => self.screen = Screen::Archive { sel: (sel + 1) % n },
-                    _ => self.screen = Screen::Title { sel: 2 },
-                }
-            }
             Screen::Main => self.key_main(k),
             Screen::PickStaff { cell, sel } => {
                 let roster = self.roster();
@@ -474,13 +502,7 @@ impl App {
                 Key::Down => self.screen = Screen::Log { scroll: scroll.saturating_sub(1) },
                 _ => self.screen = Screen::Main,
             },
-            Screen::Help => self.screen = Screen::Main,
-            Screen::Over => {
-                if matches!(k, Key::Enter | Key::Char(' ') | Key::Esc) {
-                    self.screen = Screen::Title { sel: 0 };
-                    self.game = None;
-                }
-            }
+            _ => self.key_menu(k),
         }
     }
 
@@ -566,9 +588,9 @@ impl App {
                 None => self.note = Some(("Pick a room with an anomaly in it to run a test.".to_string(), Tone::Info)),
             },
             Key::Char('l') => self.screen = Screen::Log { scroll: 0 },
-            Key::Char('?') | Key::Char('h') => self.screen = Screen::Help,
+            Key::Char('?') | Key::Char('h') => self.open(Screen::Guide { page: 0 }),
             Key::Char(' ') | Key::Char('n') => self.run_shift(),
-            Key::Esc | Key::Char('q') => self.screen = Screen::Title { sel: 0 },
+            Key::Esc | Key::Char('q') => self.screen = Screen::Pause { sel: 0 },
             _ => {}
         }
     }
@@ -592,7 +614,7 @@ impl App {
         self.g().run_shift();
         let g = self.game.as_ref().unwrap();
         let after = if g.day != day {
-            if g.offers.is_empty() { Screen::Shop { sel: 0 } } else { Screen::Offers { sel: 0 } }
+            if self.archive.settings.story { Screen::Memo } else { self.morning() }
         } else {
             Screen::Main
         };
@@ -611,7 +633,13 @@ impl App {
             Screen::Title { sel } => self.draw_title(&mut f, *sel),
             Screen::Archive { sel } => self.draw_archive(&mut f, *sel),
             Screen::Over => self.draw_over(&mut f),
-            Screen::Help => self.draw_help(&mut f),
+            Screen::Side { sel } => self.draw_side(&mut f, *sel),
+            Screen::Briefing { page } => self.draw_briefing(&mut f, *page),
+            Screen::Memo => self.draw_memo(&mut f),
+            Screen::Guide { page } => self.draw_guide(&mut f, *page),
+            Screen::Options { sel } => self.draw_options(&mut f, *sel),
+            Screen::Confirm { ask, yes } => self.draw_confirm(&mut f, *ask, *yes),
+            Screen::Credits => self.draw_credits(&mut f),
             Screen::Log { scroll } => self.draw_log(&mut f, *scroll),
             Screen::Dossier { cell } => self.draw_dossier(&mut f, *cell),
             Screen::Test { sel } => self.draw_test(&mut f, *sel),
@@ -629,6 +657,7 @@ impl App {
                 match s {
                     Screen::Place { .. } | Screen::Breach { .. } => {}
                     Screen::Moment => self.draw_moment(&mut f),
+                    Screen::Pause { sel } => self.draw_pause(&mut f, *sel),
                     Screen::PickStaff { cell, sel } => self.draw_pick_staff(&mut f, *cell, *sel),
                     Screen::PickTester { cell, sel } => self.draw_pick_tester(&mut f, *cell, *sel),
                     Screen::PickCell { staff, sel } => self.draw_pick_cell(&mut f, *staff, *sel),
@@ -651,7 +680,7 @@ impl App {
             (_, Some(_)) => " Enter assign · t test · d file",
             _ => " sealed",
         };
-        f.put_w(0, H - 1, W, &format!("{room} · Tab staff · Space shift · l log · ? help"), Color::Dim);
+        f.put_w(0, H - 1, W, &format!("{room} · Tab staff · Space shift · l log · ? help · Esc menu"), Color::Dim);
     }
 
     fn draw_anim(&self, f: &mut Frame, a: &Anim) {
@@ -680,43 +709,6 @@ impl App {
             self.draw_log_tail(f, g);
             f.put_w(0, H - 1, W, " (any key skips)", Color::Dim);
         }
-    }
-
-    fn draw_title(&self, f: &mut Frame, sel: usize) {
-        let art = [
-            "  ____                 _       ____                       _     ",
-            " |  _ \\ ___  __ _  ___| |__   | __ ) _ __ __ _ _ __   ___| |__  ",
-            " | |_) / _ \\/ _` |/ __| '_ \\  |  _ \\| '__/ _` | '_ \\ / __| '_ \\ ",
-            " |  _ <  __/ (_| | (__| | | | | |_) | | | (_| | | | | (__| | | |",
-            " |_| \\_\\___|\\__,_|\\___|_| |_| |____/|_|  \\__,_|_| |_|\\___|_| |_|",
-        ];
-        for (i, l) in art.iter().enumerate() {
-            f.put(7, 2 + i, l, Color::Gold);
-        }
-        f.put(12, 8, "A containment facility beneath the Ashen Reach, Veridion.", Color::Dim);
-        f.put(12, 10, "Choose who you work for:", Color::Text);
-        for (i, (_, name, desc)) in SIDES.iter().enumerate() {
-            let y = 12 + i * 3;
-            let mark = if i == sel { "▸" } else { " " };
-            f.put(12, y, &format!("{mark} {name}"), if i == sel { Color::Bright } else { Color::Text });
-            f.put(16, y + 1, desc, Color::Dim);
-            if i == sel {
-                f.highlight(12, y, 56);
-            }
-        }
-        let on = sel == SIDES.len();
-        let x = f.put(12, 18, if on { "▸ The archive  " } else { "  The archive  " }, if on { Color::Bright } else { Color::Text });
-        let mut line = format!("{}/{} findings", self.archive.count(), Archive::total());
-        if self.archive.runs > 0 {
-            line.push_str(&format!(" · {} of {} runs won · best {}", self.archive.wins, self.archive.runs, self.archive.best));
-        }
-        f.put(x, 18, &line, Color::Violet);
-        if on {
-            f.highlight(12, 18, 56);
-        }
-        f.put(12, 20, "Ten days. Three shifts a day. Learn every rule before it costs you.", Color::Text);
-        f.put(12, 22, "↑↓ choose · Enter start · q quit", Color::Dim);
-        f.put(12, 23, &format!("seed {}", self.seed), Color::Dim);
     }
 
     fn draw_header(&self, f: &mut Frame, g: &Game) {
@@ -1297,66 +1289,6 @@ impl App {
         }
         f.put_w(0, H - 1, W, " ↑↓ scroll · any other key back", Color::Dim);
     }
-
-    fn draw_help(&self, f: &mut Frame) {
-        let lines: &[(&str, Color)] = &[
-            ("HOW A SHIFT WORKS", Color::Gold),
-            ("", Color::Text),
-            ("Move between rooms with the arrows. Enter on a containment room: pick who works", Color::Text),
-            ("there and how. Enter on Control or the break room (or Tab): the staff roster.", Color::Text),
-            ("Work: each anomaly takes Observe, Tend, Talk, Seal (and Extract) its own way.", Color::Text),
-            ("  ✓ safe: calms it and pays  · harmless  ✗ dangerous: angers it, harm  ! nerve", Color::Text),
-            ("", Color::Text),
-            ("TESTS (t on a room, once a shift)", Color::Violet),
-            ("Send one person in to try light, sound, food, an object, coming close, quiet.", Color::Text),
-            ("Some calm it, some anger it. Repeating what calms it stops working. Two of its", Color::Text),
-            ("four findings only show while it's ANGRY, close to a breach. Find all four", Color::Text),
-            ("to learn its rule: no more overnight drift, and its work pays 1 more.", Color::Text),
-            ("", Color::Text),
-            ("A full mood bar is a BREACH (Exposure +1). It heads for the exit: send people", Color::Text),
-            ("to calm it with what tests taught you, or hold a door. Outside, it costs more.", Color::Text),
-            ("Rooms nobody calmed drift up overnight, and some neighbours upset each other.", Color::Text),
-            ("Rest heals. Body 0: dead. Mind 0: they crack (or rise to it); twice, they quit.", Color::Text),
-            ("Miss a day's quota: a strike. 3 strikes or full Exposure ends it; last 10 days.", Color::Text),
-            ("", Color::Text),
-            ("B.A.C.: safe work and tests earn Data.  Collector: only Extract earns Energy;", Color::Dim),
-            ("findings are sold for funds. Findings stay in the archive for your next runs.", Color::Dim),
-        ];
-        for (i, (t, c)) in lines.iter().enumerate() {
-            debug_assert!(t.chars().count() < W, "help line too long: {t}");
-            f.put(1, 1 + i, t, *c);
-        }
-        f.put_w(0, H - 1, W, " any key back", Color::Dim);
-    }
-
-    fn draw_over(&self, f: &mut Frame) {
-        let Some(g) = &self.game else { return };
-        let (title, text, col) = match g.over.clone().unwrap_or(Ending::Won) {
-            Ending::Won => ("THE BRANCH HOLDS", "Ten days, and the Reach never heard a thing. Someone else takes the next rotation.", Color::Green),
-            Ending::Exposed => ("EXPOSED", "Too many people saw too much. The branch is closed by morning, and quietly moved.", Color::Red),
-            Ending::Defunded => ("DEFUNDED", "Three missed quotas. Your access badge stops working at the gate.", Color::Red),
-            Ending::Empty => ("NO ONE LEFT", "The roster is empty. Only the anomalies are still on shift.", Color::Red),
-        };
-        f.put(10, 5, title, col);
-        for (i, l) in wrap(text, 60).iter().enumerate() {
-            f.put(10, 7 + i, l, Color::Text);
-        }
-        let lost = g.staff.iter().filter(|s| s.gone.is_some()).count();
-        let rules = g.cells.iter().filter(|c| c.rule_known).count();
-        let stats = [
-            format!("{} · day {} of {}", g.side.branch(), g.day.min(DAYS), DAYS),
-            format!("{} {} produced in total", g.total_output, g.side.output()),
-            format!("Staff lost: {lost} · rules learned: {rules}/{}", g.cells.len()),
-            format!("Score {}", g.score()),
-        ];
-        for (i, s) in stats.iter().enumerate() {
-            f.put(10, 11 + i, s, if i == 3 { Color::Gold } else { Color::Dim });
-        }
-        for (i, s) in g.staff.iter().filter(|s| s.gone.is_some()).take(5).enumerate() {
-            f.put(10, 16 + i, &format!("  {} — {}", s.name, s.gone.as_deref().unwrap_or("")), Color::Dim);
-        }
-        f.put_w(0, H - 1, W, " Enter: back to the title", Color::Dim);
-    }
 }
 
 /// Draws the cutaway facility. `cursor` highlights a room; `show_staff` puts workers in their rooms;
@@ -1642,11 +1574,25 @@ fn tone_color(t: Tone) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::Ending;
+    use crate::rng::Rng;
 
     fn press(app: &mut App, keys: &[Key]) {
         for k in keys {
             app.key(*k);
         }
+    }
+
+    /// From the main menu into a new run, past the briefing.
+    fn start(app: &mut App, side: Side) {
+        press(app, &[Key::Enter]);
+        if side == Side::Collector {
+            press(app, &[Key::Right]);
+        }
+        press(app, &[Key::Enter]);
+        assert!(matches!(app.screen, Screen::Briefing { .. }));
+        press(app, &[Key::Esc]);
+        assert_eq!(app.screen, Screen::Main);
     }
 
     fn settle(app: &mut App) {
@@ -1656,7 +1602,7 @@ mod tests {
     #[test]
     fn assign_from_a_room_then_animate_a_shift() {
         let mut app = App::new(11);
-        press(&mut app, &[Key::Enter]); // start (B.A.C.)
+        start(&mut app, Side::Bureau);
         assert_eq!(app.cur, (1, 0)); // first containment room
         press(&mut app, &[Key::Enter, Key::Enter, Key::Char('o')]); // first staff → Observe
         assert_eq!(app.game.as_ref().unwrap().staff[0].assign, Some((0, Work::Observe)));
@@ -1690,7 +1636,8 @@ mod tests {
     #[test]
     fn run_a_test_from_a_room() {
         let mut app = App::new(11);
-        press(&mut app, &[Key::Enter, Key::Char('t')]);
+        start(&mut app, Side::Bureau);
+        press(&mut app, &[Key::Char('t')]);
         assert!(app.render().text().contains("who goes in?"));
         press(&mut app, &[Key::Enter]);
         let text = app.render().text();
@@ -1712,7 +1659,7 @@ mod tests {
     fn every_anomaly_renders_in_the_chamber_and_its_file() {
         for k in data::KINDS {
             let mut app = App::new(1);
-            press(&mut app, &[Key::Enter]);
+            start(&mut app, Side::Bureau);
             app.g().cells[0] = game::Cell::new(data::kind(k.id), 0);
             app.g().staff[0].mind = 5;
             press(&mut app, &[Key::Char('t'), Key::Enter]);
@@ -1742,17 +1689,20 @@ mod tests {
     #[test]
     fn the_archive_survives_the_run() {
         let mut app = App::new(6);
-        press(&mut app, &[Key::Enter, Key::Char('t'), Key::Enter]);
-        assert!(app.unsaved().is_none());
+        start(&mut app, Side::Bureau);
+        press(&mut app, &[Key::Char('t'), Key::Enter]);
+        assert!(app.unsaved().is_some()); // the run itself
+        assert_eq!(app.archive.count(), 0);
         press(&mut app, &[Key::Char('f'), Key::Char('l')]); // two kinds of stimulus: a first finding
         settle(&mut app);
         let saved = app.unsaved().expect("a finding was filed");
         assert!(app.unsaved().is_none());
 
         let mut later = App::new(6);
-        later.load_archive(&saved);
+        later.load(&saved);
+        press(&mut later, &[Key::Down, Key::Down]); // Continue, New run, The archive
         assert!(later.render().text().contains("1/48 findings"));
-        press(&mut later, &[Key::Up, Key::Enter]);
+        press(&mut later, &[Key::Enter]);
         for _ in data::KINDS {
             assert!(later.render().text().contains("THE ARCHIVE"));
             press(&mut later, &[Key::Down]);
@@ -1764,17 +1714,20 @@ mod tests {
     #[test]
     fn a_finished_run_is_recorded_once() {
         let mut app = App::new(3);
-        press(&mut app, &[Key::Enter]);
+        start(&mut app, Side::Bureau);
         app.g().over = Some(Ending::Won);
         app.screen = Screen::Over;
         press(&mut app, &[Key::Char('x'), Key::Char('x'), Key::Enter]);
         assert_eq!((app.archive.runs, app.archive.wins), (1, 1));
+        assert!(app.run.is_none());
+        assert!(!app.render().text().contains("Continue"));
     }
 
     #[test]
     fn a_key_skips_the_animation() {
         let mut app = App::new(4);
-        press(&mut app, &[Key::Enter, Key::Char(' ')]);
+        start(&mut app, Side::Bureau);
+        press(&mut app, &[Key::Char(' ')]);
         assert!(app.animating());
         press(&mut app, &[Key::Char('x')]);
         assert!(!app.animating());
@@ -1783,7 +1736,8 @@ mod tests {
     #[test]
     fn cursor_moves_between_rooms_and_sealed_rooms_say_so() {
         let mut app = App::new(9);
-        press(&mut app, &[Key::Enter, Key::Up]);
+        start(&mut app, Side::Bureau);
+        press(&mut app, &[Key::Up]);
         assert_eq!(app.cur.0, 0);
         press(&mut app, &[Key::Enter]);
         assert!(app.render().text().contains("Staff roster"));
@@ -1794,7 +1748,7 @@ mod tests {
     #[test]
     fn walls_join_cleanly() {
         let mut app = App::new(2);
-        press(&mut app, &[Key::Enter]);
+        start(&mut app, Side::Bureau);
         let f = app.render();
         assert_eq!(f.cells[TOP * W].0, '┏');
         assert_eq!(f.cells[TOP * W + W - 1].0, '┓');
@@ -1806,10 +1760,12 @@ mod tests {
     #[test]
     fn bureau_has_no_extract_option() {
         let mut app = App::new(5);
-        press(&mut app, &[Key::Enter, Key::Enter, Key::Enter]);
+        start(&mut app, Side::Bureau);
+        press(&mut app, &[Key::Enter, Key::Enter]);
         assert!(!app.render().text().contains("[x] Extract"));
         let mut app = App::new(5);
-        press(&mut app, &[Key::Down, Key::Enter, Key::Enter, Key::Enter]);
+        start(&mut app, Side::Collector);
+        press(&mut app, &[Key::Enter, Key::Enter]);
         assert!(app.render().text().contains("[x] Extract"));
     }
 
@@ -1817,12 +1773,12 @@ mod tests {
     fn every_screen_renders_through_a_whole_run() {
         let mut app = App::new(3);
         let _ = app.render();
-        press(&mut app, &[Key::Enter]);
+        start(&mut app, Side::Bureau);
         for k in [Key::Char('?'), Key::Esc, Key::Char('l'), Key::Esc, Key::Tab, Key::Esc, Key::Char('d'), Key::Right, Key::Esc] {
             app.key(k);
             let _ = app.render();
         }
-        let mut breaches = 0;
+        let (mut breaches, mut memos) = (0, 0);
         app.g().cells[0].unrest = 9; // the first shift ends in a breach
         for _ in 0..80 {
             while matches!(app.screen, Screen::Breach { .. } | Screen::Moment) {
@@ -1836,6 +1792,12 @@ mod tests {
                 press(&mut app, &[Key::Enter, Key::Down]);
                 settle(&mut app);
                 breaches += 1;
+            }
+            if app.screen == Screen::Memo {
+                let text = app.render().text();
+                assert!(text.contains("End of day") && text.contains("last director's notes"));
+                press(&mut app, &[Key::Enter]);
+                memos += 1;
             }
             if matches!(app.screen, Screen::Offers { .. }) {
                 assert!(app.render().text().contains("Escort's note"));
@@ -1852,8 +1814,165 @@ mod tests {
                 break;
             }
         }
-        assert!(breaches > 0);
+        assert!(breaches > 0 && memos > 0);
         assert!(app.render().text().contains("Score"));
+    }
+
+    #[test]
+    fn a_saved_run_comes_back_exactly() {
+        const KEYS: [Key; 22] = [
+            Key::Up, Key::Down, Key::Left, Key::Right, Key::Enter, Key::Enter, Key::Enter, Key::Enter, Key::Esc, Key::Tab,
+            Key::Char(' '), Key::Char(' '), Key::Char('t'), Key::Char('o'), Key::Char('k'), Key::Char('f'), Key::Char('l'),
+            Key::Char('x'), Key::Char('h'), Key::Char('c'), Key::Char('?'), Key::Char('é'),
+        ];
+        let (mut resumed, mut days) = (0, 0);
+        for seed in 0..120 {
+            let mut rng = Rng::new(seed + 1);
+            let mut app = App::new(seed);
+            for f in &mut app.archive.found {
+                *f = [rng.chance(50); 4]; // what's on file changes what a run starts with
+            }
+            app.archive.settings.animations = rng.chance(50);
+            start(&mut app, if rng.chance(50) { Side::Bureau } else { Side::Collector });
+            let mut save = app.unsaved().unwrap();
+            for _ in 0..rng.below(900) {
+                let k = *rng.pick(&KEYS);
+                // stay in the run: the menus can abandon it, or start another
+                if matches!(app.screen, Screen::Pause { .. } | Screen::Options { .. } | Screen::Confirm { .. }) {
+                    app.key(Key::Esc);
+                    continue;
+                }
+                app.key(k);
+                if rng.chance(60) {
+                    app.tick();
+                }
+                if let Some(s) = app.unsaved() {
+                    save = s;
+                }
+            }
+            app.skip();
+            let Some(g) = app.game.as_ref().filter(|g| g.over.is_none()) else { continue };
+            let mut later = App::new(999);
+            later.load(&save);
+            assert!(later.render().text().contains("Continue"));
+            press(&mut later, &[Key::Enter]);
+            let again = later.game.as_ref().unwrap_or_else(|| panic!("seed {seed}: the run was lost"));
+            assert_eq!(format!("{again:?}"), format!("{g:?}"), "seed {seed}");
+            assert_eq!(later.archive, app.archive);
+            resumed += 1;
+            days = days.max(g.day);
+            // and it goes on being saved
+            press(&mut later, &[Key::Down]);
+            let _ = later.render();
+        }
+        assert!(resumed > 40 && days >= 3, "{resumed} runs, up to day {days}");
+    }
+
+    #[test]
+    fn a_run_from_other_rules_is_dropped_politely() {
+        let mut app = App::new(5);
+        start(&mut app, Side::Bureau);
+        press(&mut app, &[Key::Char(' '), Key::Char(' ')]);
+        let save = app.unsaved().unwrap().replace(&SavedRun::check(app.game.as_ref().unwrap()), "9.9.9.9.9.9");
+        let mut later = App::new(5);
+        later.load(&save);
+        press(&mut later, &[Key::Enter]);
+        assert!(later.game.is_none() && later.run.is_none());
+        assert!(later.render().text().contains("another version"));
+        for broken in ["reach-branch 1\nrun", "reach-branch 1\nrun 1 x bureau 0 0 1 .", "reach-branch 1\nrun 0 1 bureau 0 0 1 ."] {
+            later.load(broken);
+            assert!(later.run.is_none());
+        }
+    }
+
+    #[test]
+    fn pause_options_and_confirmations() {
+        let mut app = App::new(8);
+        start(&mut app, Side::Bureau);
+        press(&mut app, &[Key::Esc]);
+        assert!(app.render().text().contains("PAUSED"));
+        press(&mut app, &[Key::Down, Key::Down, Key::Enter]); // options
+        let text = app.render().text();
+        assert!(text.contains("OPTIONS") && !text.contains("Erase"));
+        press(&mut app, &[Key::Enter, Key::Esc]); // no animations
+        assert!(matches!(app.screen, Screen::Pause { .. }));
+        press(&mut app, &[Key::Esc, Key::Char(' ')]);
+        assert!(!app.animating());
+        assert_eq!(app.game.as_ref().unwrap().shift, Shift::Afternoon);
+
+        // to the main menu and back, then a new run over it
+        press(&mut app, &[Key::Esc, Key::Down, Key::Down, Key::Down, Key::Enter]);
+        assert!(app.render().text().contains("day 1 of 10"));
+        press(&mut app, &[Key::Enter]);
+        assert_eq!(app.screen, Screen::Main);
+        press(&mut app, &[Key::Esc, Key::Up, Key::Up, Key::Enter, Key::Down, Key::Enter, Key::Right, Key::Enter]);
+        assert!(app.render().text().contains("START A NEW RUN?"));
+        press(&mut app, &[Key::Enter]); // the safe answer comes first
+        assert!(app.run.as_ref().unwrap().side == Side::Bureau);
+        press(&mut app, &[Key::Enter, Key::Right, Key::Enter]);
+        assert!(app.run.as_ref().unwrap().side == Side::Collector);
+
+        // abandon
+        press(&mut app, &[Key::Esc, Key::Esc, Key::Up, Key::Enter, Key::Right, Key::Enter]);
+        assert!(app.game.is_none() && app.run.is_none());
+        assert_eq!(app.archive.runs, 0);
+
+        // erase the archive, keeping the options
+        app.archive.found[0] = [true; 4];
+        press(&mut app, &[Key::Down, Key::Down, Key::Down, Key::Enter, Key::Down, Key::Down, Key::Enter, Key::Right, Key::Enter]);
+        assert_eq!(app.archive.count(), 0);
+        assert!(!app.archive.settings.animations);
+    }
+
+    /// Every text has to fit the place it's drawn in.
+    #[test]
+    fn every_text_fits_its_screen() {
+        use crate::story;
+        let mut app = App::new(1);
+        for (page, p) in story::GUIDE.iter().enumerate() {
+            app.screen = Screen::Guide { page };
+            let f = app.render(); // asserts the height
+            assert!(f.text().contains(p.title));
+            assert_eq!(f.row_text(H - 2).trim(), "", "guide page {page}");
+        }
+        for side in [Side::Bureau, Side::Collector] {
+            app.game = Some(Game::new(1, side));
+            for page in 0..story::briefing(side).len() {
+                app.screen = Screen::Briefing { page };
+                let f = app.render();
+                let last = story::briefing(side)[page].text.last().unwrap().split(' ').next_back().unwrap();
+                assert!(f.text().contains(last) && f.row_text(19).trim_matches(['│', ' ']).is_empty(), "{side:?} briefing {page}");
+            }
+            for day in 2..=10 {
+                assert!(wrap(story::memo(side, day), 66).len() <= 4, "{side:?} memo {day}");
+            }
+            for end in [Ending::Won, Ending::Exposed, Ending::Defunded, Ending::Empty] {
+                assert!(wrap(story::ending(side, &end).1, 60).len() <= 4, "{side:?} {end:?}");
+                app.g().over = Some(end);
+                app.screen = Screen::Over;
+                assert!(app.render().text().contains("Score"));
+            }
+        }
+        for j in &story::JOBS {
+            assert!(wrap(j.pitch, 31).len() <= 4);
+        }
+        app.game = None;
+        app.screen = Screen::Credits;
+        assert!(app.render().text().contains("Joeeeemamaa"));
+    }
+
+    #[test]
+    fn the_cameras_show_what_is_on_file() {
+        let mut app = App::new(1);
+        assert!(app.render().text().contains("NO SIGNAL"));
+        app.archive.found = vec![[true; 4]; data::KINDS.len()];
+        for _ in 0..data::KINDS.len() * 12 {
+            assert!(app.idle());
+            let _ = app.render();
+        }
+        assert!(app.render().text().contains(&format!("#{}", data::KINDS[0].id)));
+        app.archive.settings.animations = false;
+        assert!(!app.idle());
     }
 
     #[test]

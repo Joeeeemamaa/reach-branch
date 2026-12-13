@@ -14,7 +14,7 @@
   const seed = Math.floor(Math.random() * 2 ** 32);
   rb.rb_start(seed >>> 0, Date.now() >>> 0);
 
-  // The archive (findings kept between runs) lives in this browser's storage.
+  // The archive (findings kept between runs) and the run in progress live in this browser's storage.
   const SAVE = 'reach-branch-archive';
   try {
     const saved = new TextEncoder().encode(localStorage.getItem(SAVE) || '');
@@ -92,6 +92,10 @@
     send(code);
   });
   document.querySelectorAll('.pad button').forEach((b) => b.addEventListener('click', () => { send(Number(b.dataset.k)); canvas.focus(); }));
+  // The main menu's camera monitor, unless the reader prefers less motion.
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    setInterval(() => { if (!timer && rb.rb_idle()) draw(); }, 400);
+  }
   draw();
   canvas.focus();
 })().catch((err) => {

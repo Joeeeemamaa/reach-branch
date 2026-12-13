@@ -30,7 +30,8 @@ A facility-management roguelike that runs in a terminal, and in the browser thro
 - **Choose your arrivals.** On days 3, 5, 7 and 9 you take one of three sealed files, with only the escort's note to go on. Dangerous ones pay more. Then you pick its room, and **neighbours matter**: some calm each other overnight, some make each other worse.
 - **Staff** have Body and Mind. At 0 Body they die. The first time their Mind hits 0 they crack and turn **paranoid**, **reckless** or **withdrawn**, or now and then find their nerve and become **resolute**; the second time they quit. People who share shifts become friends, rest better together, and take a loss hard. Resting heals; funds buy new hires, treatment and reinforcements.
 - **Meet the daily quota** or take a strike. Three strikes or full Exposure ends the run. Survive ten days to win. Each run deals different anomalies, staff and events, from a seed you can replay.
-- **The archive is permanent.** Every finding and neighbour effect you discover is kept between runs, in the browser's storage or a small file for the terminal version. One finding lets you recognise an anomaly on a sealed file; all four mean later runs start out knowing how it takes every kind of work. There are 48 to collect.
+- **The archive is permanent.** Every finding and neighbour effect you discover is kept between runs, in the browser's storage or a small file for the terminal version. One finding lets you recognise an anomaly on a sealed file; all four mean later runs start out knowing how it takes every kind of work. There are 48 to collect. The cameras on the main menu only show what you have on file.
+- **Close it whenever you like.** The run in progress is saved after every key, and **Continue** picks it up where you left. Each side has its own briefing, morning memos and endings, which can be turned off in the options.
 
 The anomalies come from my B.A.C. compendium for Veridion (the Static Man, the Mirror Nurse, the Drink, the Menders, the Red-Eyed Sleeper…), with two written for the game: the Lantern Moth and the Second Shift. Their in-game reactions follow each record's rules.
 
@@ -43,7 +44,7 @@ cargo run --release            # a random run
 cargo run --release -- 42      # replay seed 42
 ```
 
-Keys: arrows move between rooms · Enter assign (or the roster, from Control) · Tab roster · t test · d anomaly file · r rest · Space run the shift (any key skips the animation) · l log · ? help · Esc back.
+Keys: arrows move between rooms · Enter assign (or the roster, from Control) · Tab roster · t test · d anomaly file · r rest · Space run the shift (any key skips the animation) · l log · ? how to play · Esc back or pause menu · Ctrl+C quit (the run is saved).
 
 **Browser:**
 
@@ -56,9 +57,9 @@ npx serve web                  # or any static file server
 ## How it's built
 
 - **Rust, no dependencies.** The terminal front end talks to the Windows console API directly (and `stty` on macOS/Linux) for raw keys, and draws with ANSI escape codes.
-- **One core, two front ends.** `game.rs` holds the rules, `ui.rs` the screens, and both render into one 80×25 grid of styled characters (`frame.rs`). The terminal prints it; the browser draws it on a canvas, one character per cell, so symbols never shift the columns.
-- **Tiny WebAssembly.** The web build is about 190 KB, with a handful of plain exported functions (start, key, tick, render, load, save) and no JavaScript glue generator.
-- **Seeded and tested.** A small xorshift generator makes every run replayable; tests cover the reactions, breaches, refusing, research unlocks, the test chamber, playable breaches, neighbours, the archive file, every screen, and that the same seed replays the same run. `cargo run --release --example balance` plays thousands of runs with simple strategies to check the balance.
+- **One core, two front ends.** `game.rs` holds the rules, `ui.rs` the facility screens, `ui/menu.rs` the menus, `story.rs` the texts, and both render into one 80×25 grid of styled characters (`frame.rs`). The terminal prints it; the browser draws it on a canvas, one character per cell, so symbols never shift the columns.
+- **Tiny WebAssembly.** The web build is about 220 KB, with a handful of plain exported functions (start, key, tick, render, load, save) and no JavaScript glue generator.
+- **Seeded and tested.** A small xorshift generator makes every run replayable, so a saved run is just its seed and the keys pressed so far, played back in an instant; tests cover the reactions, breaches, refusing, research unlocks, the test chamber, playable breaches, neighbours, the archive file, random runs saved and resumed, every screen, and that the same seed replays the same run. `cargo run --release --example balance` plays thousands of runs with simple strategies to check the balance.
 
 ## Credits
 

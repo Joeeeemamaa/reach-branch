@@ -16,7 +16,7 @@ fn main() {
     let mut app = App::new(seed);
     let save = save_path();
     if let Some(text) = save.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-        app.load_archive(&text);
+        app.load(&text);
     }
     // Keys come from a reader thread so the screen can animate between key presses.
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -30,11 +30,13 @@ fn main() {
         }
     });
     let frame_time = std::time::Duration::from_millis(70);
+    let idle_time = std::time::Duration::from_millis(400);
     loop {
         let _ = write!(out, "{}", app.render().to_ansi());
         let _ = out.flush();
-        let bytes = if app.animating() {
-            match rx.recv_timeout(frame_time) {
+        let wait = if app.animating() { Some(frame_time) } else { app.idling().then_some(idle_time) };
+        let bytes = if let Some(wait) = wait {
+            match rx.recv_timeout(wait) {
                 Ok(b) => Some(b),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
                 Err(_) => break,
@@ -52,7 +54,11 @@ fn main() {
                 }
             }
             None => {
-                app.tick();
+                if app.animating() {
+                    app.tick();
+                } else {
+                    app.idle();
+                }
             }
         }
         if let (Some(text), Some(p)) = (app.unsaved(), &save) {
@@ -115,8 +121,8 @@ fn parse_keys(bytes: &[u8]) -> Vec<Key> {
         } else if c == '\t' {
             keys.push(Key::Tab);
         } else if c == '\x03' {
-            // Ctrl+C: back to the title, then quit
-            keys.extend([Key::Esc, Key::Esc, Key::Esc, Key::Char('q')]);
+            // Ctrl+C (the run in progress is saved)
+            keys.push(Key::Quit);
         } else if !c.is_control() {
             keys.push(Key::Char(c.to_ascii_lowercase()));
         }

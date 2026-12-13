@@ -10,6 +10,7 @@ pub mod frame;
 pub mod game;
 pub mod people;
 pub mod rng;
+pub mod story;
 pub mod ui;
 
 #[cfg(target_arch = "wasm32")]
@@ -34,7 +35,7 @@ mod web {
     pub extern "C" fn rb_load() {
         let text = String::from_utf8_lossy(&IN.lock().unwrap()).into_owned();
         if let Some(app) = APP.lock().unwrap().as_mut() {
-            app.load_archive(&text);
+            app.load(&text);
         }
     }
 
@@ -87,6 +88,12 @@ mod web {
     #[unsafe(no_mangle)]
     pub extern "C" fn rb_tick() -> u32 {
         APP.lock().unwrap().as_mut().map(|a| a.tick() as u32).unwrap_or(0)
+    }
+
+    /// Moves the main menu's background along. Returns 1 if there is something to redraw.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rb_idle() -> u32 {
+        APP.lock().unwrap().as_mut().map(|a| a.idle() as u32).unwrap_or(0)
     }
 
     #[unsafe(no_mangle)]
