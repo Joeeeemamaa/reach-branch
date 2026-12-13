@@ -117,6 +117,8 @@ pub enum Special {
     Host,
     /// Losing staff anywhere stirs it.
     Roster,
+    /// Angry at night, it reaches someone who rested that shift: they wake with a fever.
+    Fever,
 }
 
 #[derive(Debug)]
@@ -232,6 +234,14 @@ pub static KINDS: &[Kind] = &[
         record: false,
     },
     Kind {
+        id: "1120", name: "The Wet Footprints", threat: 2, contain: Contain::Easy, harm: Harm::Body, nocturnal: true,
+        react: [Good, Good, Neutral, Bad, Bad], special: Special::Fever,
+        blurb: "Bare wet footprints that cross the floor at night and stop beside whoever is asleep. They wake with a fever.",
+        rule: "Keep one bunk made up and empty for it. If the prints reach a sleeper, wake them.",
+        breach: "Wet prints down every corridor, one set to each bunk. The sick bay is full by morning.",
+        record: false,
+    },
+    Kind {
         id: "7312", name: "The Red-Eyed Sleeper", threat: 4, contain: Contain::Hard, harm: Harm::Mind, nocturnal: true,
         react: [Good, Good, Neutral, Bad, Bad], special: Special::None,
         blurb: "Eyes in the dark of a still basin. It moves the moment you look away.",
@@ -294,6 +304,7 @@ pub fn icon(id: &str) -> char {
         "2301" => '♨', // the Drink
         "6120" => '§', // the Menders
         "8512" => '☗', // the Second Shift's badge
+        "1120" => '¶', // the Wet Footprints
         "7312" => '◉', // the Red-Eyed Sleeper
         _ => '?',
     }

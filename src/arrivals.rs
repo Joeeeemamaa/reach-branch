@@ -14,6 +14,7 @@ pub fn clue(id: &str) -> &'static str {
         "2301" => "\"He was very polite. Say no thank you.\"",
         "6120" => "\"Check your hands for cuts before you open this.\"",
         "8512" => "\"The driver's relief was already in the cab.\"",
+        "1120" => "\"Nobody slept in the van. Whoever dozed off is in the hospital.\"",
         "7312" => "\"Fan on at all times. We took turns blinking.\"",
         _ => "\"No notes.\"",
     }
@@ -49,6 +50,7 @@ pub static NEIGHBOURS: &[Neighbour] = &[
     n("6120", "4418", 1, "Scratching from the tanks. The cat's fur won't lie flat."),
     n("7312", "8840", 1, "The air next door is dead still. The moth's lamp burns straight up."),
     n("7312", "6120", -1, "The stillness spreads. The tanks go quiet."),
+    n("0731", "1120", -1, "The phone next door rings all night. Nobody sleeps, and the prints stop."),
 ];
 
 #[cfg(test)]

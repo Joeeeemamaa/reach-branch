@@ -440,6 +440,15 @@ impl Game {
                     self.cells[ci].unrest += 1;
                     self.say(format!("The power flickers. {} is one step closer.", self.cells[ci].kind.name), Tone::Bad);
                 }
+                if self.cells[ci].kind.special == Special::Fever && self.cells[ci].mood() == Mood::Angry {
+                    let slept: Vec<usize> = self.active_staff().filter(|(_, s)| s.assign.is_none() && s.tested.is_none()).map(|(i, _)| i).collect();
+                    if !slept.is_empty() {
+                        let si = *self.rng.pick(&slept);
+                        let n = self.staff[si].name.split(' ').next().unwrap_or("").to_string();
+                        self.say(format!("Wet prints lead to {n}'s bunk. {n} wakes with a fever."), Tone::Bad);
+                        self.hurt(si, ci, 2, Harm::Body);
+                    }
+                }
             }
         }
         for ci in 0..self.cells.len() {
@@ -1417,6 +1426,21 @@ mod tests {
         // +2 for bad work, +1 overnight drift (the night shift ends the day, and it wasn't tended)
         assert_eq!(g.cells[0].unrest, 3);
         assert!(g.log.iter().any(|(t, _)| t.contains("went wrong")));
+    }
+
+    #[test]
+    fn the_footprints_reach_a_sleeper_on_an_angry_night() {
+        let mut g = game_with(&["1120"], Side::Bureau);
+        g.cells[0].unrest = 4; // angry, two short of a breach
+        g.run_shift(); // morning: nothing happens while it's day
+        assert!(!g.log.iter().any(|(t, _)| t.contains("fever")));
+        g.shift = Shift::Night;
+        g.cells[0].unrest = 4;
+        let before: u8 = g.staff.iter().map(|s| s.body).sum();
+        g.run_shift();
+        assert!(g.log.iter().any(|(t, _)| t.contains("wakes with a fever")));
+        // everyone rested (+1 each, up to their max), and one of them lost 2
+        assert!(g.staff.iter().map(|s| s.body).sum::<u8>() < before + g.staff.len() as u8);
     }
 
     #[test]

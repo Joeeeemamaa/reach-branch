@@ -211,6 +211,20 @@ pub static PROFILES: &[Profile] = &[
         art: &["      .---.      ", "     ( ~~~ )     ", "    .-'---'-.    ", "    |  [::] |    ", "    |       |    ", "    '-|---|-'    "],
     },
     Profile {
+        id: "1120",
+        effects: [
+            (1, "{w} lights the floor. The prints turn away, toward the dark bunks."),
+            (-2, "{w} rings the wake-up bell. The prints stop mid-step."),
+            (0, "{w} leaves a tray by the door. The prints walk around it."),
+            (-2, "{w} makes up an empty bunk and turns the blanket down. The prints climb in."),
+            (1, "{w} stands in the prints. They're warm, and {w} feels very tired."),
+            (2, "{w} sits still and lets their eyes close. The prints come straight over."),
+        ],
+        common: ["Bare feet, always the same size. Nobody has seen them being made.", "The water in them is warm, and tastes of salt."],
+        rare: ["Restless at night, it goes to whoever is sleeping nearest.", "Anyone woken before it reaches them is no use to it."],
+        art: &["        .oO      ", "       (   )     ", "        '-'  .oO ", "   .oO      (   )", "  (   )      '-' ", "   '-'           "],
+    },
+    Profile {
         id: "7312",
         effects: [
             (0, "{w} kills the lights. Two red points shine anyway."),

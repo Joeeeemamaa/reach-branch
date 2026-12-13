@@ -1703,7 +1703,7 @@ mod tests {
         let mut later = App::new(6);
         later.load(&saved);
         press(&mut later, &[Key::Down, Key::Down]); // Continue, New run, The archive
-        assert!(later.render().text().contains("1/48 findings"));
+        assert!(later.render().text().contains(&format!("1/{} findings", Archive::total())));
         press(&mut later, &[Key::Enter]);
         for _ in data::KINDS {
             assert!(later.render().text().contains("THE ARCHIVE"));
