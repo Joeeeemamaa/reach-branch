@@ -680,7 +680,9 @@ impl App {
             (_, Some(_)) => " Enter assign · t test · d file",
             _ => " sealed",
         };
-        f.put_w(0, H - 1, W, &format!("{room} · Tab staff · Space shift · l log · ? help · Esc menu"), Color::Dim);
+        let hint = format!("{room} · Tab staff · Space shift · l log · Esc menu");
+        debug_assert!(hint.chars().count() <= W, "hint too long: {hint}");
+        f.put_w(0, H - 1, W, &hint, Color::Dim);
     }
 
     fn draw_anim(&self, f: &mut Frame, a: &Anim) {
